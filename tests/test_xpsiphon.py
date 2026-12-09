@@ -18,6 +18,8 @@ import io
 import json
 import os
 import re
+import shutil
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -30,6 +32,9 @@ LOADER = importlib.machinery.SourceFileLoader("xpsiphon_manager", str(ROOT / "xp
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 assert SPEC is not None
 xp = importlib.util.module_from_spec(SPEC)
+# dataclasses resolves annotations through sys.modules, so the module has to be
+# registered before it executes.
+sys.modules[LOADER.name] = xp
 LOADER.exec_module(xp)
 
 
@@ -564,6 +569,187 @@ class HardModeTests(unittest.TestCase):
             self.assertFalse(xp._claim_refresh())
         finally:
             xp._release_refresh_claim()
+
+
+class BeastModeTests(unittest.TestCase):
+    def write_config(self, paths: xp.Paths) -> xp.Location:
+        paths.conf_dir.mkdir(parents=True)
+        data = dict(xp.CONFIG_BASE)
+        data.update({"LocalSocksProxyPort": 1102, "LocalHttpProxyPort": 8102, "EgressRegion": "US"})
+        path = paths.conf_dir / "psiphon.US.config"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return xp.Location("US", "US", path, "1102", "8102")
+
+    def test_beast_overlay_is_fork_only_aggressive_establishment(self) -> None:
+        overlay = xp.beast_config_overlay()
+        self.assertTrue(overlay["AggressiveEstablishment"])
+        self.assertGreaterEqual(overlay["ConnectionWorkerPoolSize"], 30)
+        self.assertTrue(overlay["EmitDiagnosticNotices"])
+
+    def test_beast_alone_keeps_every_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            location = self.write_config(paths)
+            runtime = xp.write_runtime_config(paths, location, hard=False, beast=True)
+            self.assertEqual(runtime, xp.beast_runtime_config(paths, location))
+            data = json.loads(runtime.read_text(encoding="utf-8"))
+            self.assertNotIn("LimitTunnelProtocols", data)
+            self.assertTrue(data["AggressiveEstablishment"])
+            self.assertFalse(xp.hard_runtime_config(paths, location).exists())
+
+    def test_hard_plus_beast_combines_both_overlays(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            location = self.write_config(paths)
+            original = location.config_path.read_text(encoding="utf-8")
+            runtime = xp.write_runtime_config(paths, location, hard=True, beast=True)
+            data = json.loads(runtime.read_text(encoding="utf-8"))
+            self.assertEqual(location.config_path.read_text(encoding="utf-8"), original)
+            self.assertEqual(data["LimitTunnelProtocols"], xp.HARD_CDN_PROTOCOLS)
+            self.assertTrue(data["AggressiveEstablishment"])
+            # Switching back to plain hard mode must not leave a stale beast file.
+            self.assertFalse(xp.beast_runtime_config(paths, location).exists())
+
+    def test_disabling_both_modes_returns_to_the_base_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            location = self.write_config(paths)
+            paths.run_dir.mkdir(parents=True, exist_ok=True)
+            xp.write_runtime_config(paths, location, hard=True, beast=True)
+            self.assertEqual(
+                xp.write_runtime_config(paths, location, hard=False, beast=False),
+                location.config_path,
+            )
+            self.assertFalse(xp.hard_runtime_config(paths, location).exists())
+            self.assertFalse(xp.beast_runtime_config(paths, location).exists())
+
+    def test_beast_process_is_recognized_by_its_runtime_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            location = self.write_config(paths)
+            runtime = xp.write_runtime_config(paths, location, hard=False, beast=True)
+            cmdline = f"{paths.hard_bin} -config {runtime} -dataRootDirectory /tmp/x"
+            with mock.patch.object(xp, "read_proc_cmdline", return_value=cmdline):
+                self.assertTrue(xp.pid_matches_location(123, paths, location))
+
+    def test_state_migration_keeps_beast_off_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            self.assertFalse(xp.location_beast(paths, "US"))
+            xp.update_location_settings(paths, "US", beast=True)
+            self.assertTrue(xp.location_beast(paths, "US"))
+            self.assertEqual(xp.location_options(paths, "US"), ("normal", True, True))
+            state = json.loads(xp.location_state_path(paths).read_text(encoding="utf-8"))
+            self.assertEqual(state["version"], 1)
+            self.assertTrue(state["locations"]["US"]["beast"])
+
+    def test_go_runtime_env_is_bounded_and_overridable(self) -> None:
+        normal = xp.go_runtime_env(beast=False)
+        beast = xp.go_runtime_env(beast=True)
+        self.assertLessEqual(int(normal["GOMAXPROCS"]), 4)
+        self.assertGreaterEqual(int(normal["GOMAXPROCS"]), 1)
+        self.assertEqual(normal["GOMEMLIMIT"], "128MiB")
+        self.assertEqual(beast["GOMEMLIMIT"], "192MiB")
+        with mock.patch.dict(
+            os.environ,
+            {"XPSIPHON_GOMAXPROCS": "2", "XPSIPHON_GOMEMLIMIT": "96MiB", "XPSIPHON_GOGC": "50"},
+        ):
+            tuned = xp.go_runtime_env(beast=True)
+        self.assertEqual(tuned, {"GOMAXPROCS": "2", "GOMEMLIMIT": "96MiB", "GOGC": "50"})
+
+
+class PerLocationUnitTests(unittest.TestCase):
+    def test_unit_template_supervises_one_location(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            unit = xp.per_location_unit_template(paths)
+            self.assertIn('ExecStart="/usr/local/bin/xpsiphon" __run-location %i', unit)
+            self.assertIn('ExecStopPost="/usr/local/bin/xpsiphon" __cleanup-location %i', unit)
+            self.assertIn("Restart=on-failure", unit)
+            self.assertIn("MemoryHigh=", unit)
+            self.assertIn("MemoryMax=", unit)
+            self.assertIn("CPUWeight=", unit)
+            self.assertIn("WantedBy=multi-user.target", unit)
+            # Each instance must be identified by its own location config dir.
+            self.assertIn("XPSIPHON_CONF_DIR", unit)
+            self.assertEqual(xp.per_location_unit_path(paths).name, "xpsiphon@.service")
+            self.assertEqual(xp.per_location_unit("US"), "xpsiphon@US.service")
+
+    def test_unit_memory_limits_are_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            with mock.patch.dict(os.environ, {"XPSIPHON_UNIT_MEMORY_MAX": "lots"}):
+                with self.assertRaises(SystemExit):
+                    xp.per_location_unit_template(paths)
+
+    def test_global_service_forwards_go_tuning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            with mock.patch.dict(os.environ, {"XPSIPHON_GOMAXPROCS": "2"}):
+                service = xp.service_unit(paths)
+                instance = xp.per_location_unit_template(paths)
+            self.assertIn('Environment="XPSIPHON_GOMAXPROCS=2"', service)
+            self.assertIn('Environment="XPSIPHON_GOMAXPROCS=2"', instance)
+
+
+class ReleaseManifestTests(unittest.TestCase):
+    def manifest(self, **overrides: object) -> dict:
+        manifest = {
+            "schema": 1,
+            "version": "2.4.0",
+            "tag": "v2.4.0",
+            "channel": "stable",
+            "installer": {
+                "url": "https://github.com/IzumiRain/xPsiphon/releases/download/v2.4.0/install.sh",
+                "sha256": "a" * 64,
+            },
+            "manager": {"sha256": "b" * 64},
+            "signature": {"algorithm": "ed25519", "key_id": "f6c4f60badc87480", "value": "AAAA"},
+        }
+        manifest.update(overrides)
+        return manifest
+
+    def test_signing_payload_is_deterministic_and_excludes_signature(self) -> None:
+        manifest = self.manifest()
+        payload = xp.release_signing_payload(manifest)
+        self.assertNotIn(b"signature", payload)
+        self.assertEqual(payload, xp.release_signing_payload(json.loads(json.dumps(manifest))))
+
+    def test_unsigned_or_misdirected_manifests_are_rejected(self) -> None:
+        cases = {
+            "no signature": self.manifest(signature=None),
+            "wrong algorithm": self.manifest(signature={"algorithm": "rsa", "value": "AAAA"}),
+            "tag mismatch": self.manifest(tag="v9.9.9"),
+            "unpinned installer": self.manifest(
+                installer={"url": "https://example.com/install.sh", "sha256": "a" * 64}
+            ),
+            "http installer": self.manifest(
+                installer={
+                    "url": "http://github.com/IzumiRain/xPsiphon/releases/download/v2.4.0/install.sh",
+                    "sha256": "a" * 64,
+                }
+            ),
+            "bad hash": self.manifest(installer={"url": "https://example.com/v2.4.0/x", "sha256": "xyz"}),
+            "bad schema": self.manifest(schema=99),
+        }
+        for name, manifest in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    xp.verify_release_manifest(manifest)
+
+    def test_tampered_signature_is_rejected(self) -> None:
+        if not shutil.which("openssl"):
+            self.skipTest("OpenSSL is required for signature verification")
+        with self.assertRaises(ValueError):
+            xp.verify_release_manifest(self.manifest(), public_key=xp.RELEASE_PUBLIC_KEY)
+
+    def test_embedded_public_key_matches_repository_copy(self) -> None:
+        published = (ROOT / "keys" / "release-public.pem").read_text(encoding="utf-8")
+        self.assertEqual(published.strip(), xp.RELEASE_PUBLIC_KEY.strip())
+        self.assertIn("BEGIN PUBLIC KEY", published)
+
+    def test_downgrade_is_refused(self) -> None:
+        self.assertGreater(xp.version_tuple("2.10.0"), xp.version_tuple("2.9.0"))
 
 
 class VersionConsistencyTests(unittest.TestCase):

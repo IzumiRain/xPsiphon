@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_NAME="xpsiphon"
 SHORT_NAME="xp"
-VERSION="2.3.0"
+VERSION="2.4.0"
 GITHUB_REPO="${XPSIPHON_GITHUB_REPO:-IzumiRain/xPsiphon}"
 GITHUB_REF="${XPSIPHON_GITHUB_REF:-main}"
 RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_REF}"
@@ -19,6 +19,7 @@ PSIPHON_CORE_PINNED_URL="${PSIPHON_CORE_REPO}/${PSIPHON_CORE_COMMIT}/linux/psiph
 PSIPHON_CORE_LATEST_URL="${PSIPHON_CORE_REPO}/master/linux/psiphon-tunnel-core-x86_64"
 PSIPHON_CORE_URL="${PSIPHON_CORE_PINNED_URL}"
 
+EXPECTED_MANAGER_SHA256="${XPSIPHON_MANAGER_SHA256:-}"
 INSTALL_PATH="${XPSIPHON_INSTALL_PATH:-/usr/local/bin/${APP_NAME}}"
 SHORT_PATH="${XPSIPHON_SHORT_PATH:-/usr/local/bin/${SHORT_NAME}}"
 PSIPHON_DIR="${XPSIPHON_PSIPHON_DIR:-/etc/psiphon}"
@@ -441,6 +442,18 @@ install_sudo_aliases() {
   log "sudo-reachable aliases: /usr/bin/${APP_NAME}, /usr/bin/${SHORT_NAME}"
 }
 
+verify_expected_manager() {
+  local file="$1"
+  [[ -n "${EXPECTED_MANAGER_SHA256}" ]] || return 0
+  local sha_result=0
+  verify_sha256 "${file}" "${EXPECTED_MANAGER_SHA256}" || sha_result=$?
+  if [[ "${sha_result}" -eq 1 ]]; then
+    fail "Manager SHA-256 mismatch; refusing to install a tampered or corrupted ${APP_NAME}."
+  elif [[ "${sha_result}" -eq 2 ]]; then
+    fail "Cannot verify the signed manager checksum: no sha256sum, shasum, or openssl."
+  fi
+}
+
 install_manager() {
   local source_app
   source_app="$(source_dir)/${APP_NAME}"
@@ -449,6 +462,7 @@ install_manager() {
 
   if [[ -f "${source_app}" ]]; then
     log "Installing manager from local file: ${source_app}"
+    verify_expected_manager "${source_app}"
     python3 -m py_compile "${source_app}"
     install -m 0755 "${source_app}" "${INSTALL_PATH}"
   elif [[ "${offline}" -eq 1 ]]; then
@@ -458,6 +472,7 @@ install_manager() {
     local tmp_app
     tmp_app="$(mktemp)"
     curl -fL --retry 3 --connect-timeout 20 "${APP_URL}" -o "${tmp_app}"
+    verify_expected_manager "${tmp_app}"
     python3 -m py_compile "${tmp_app}"
     install -m 0755 "${tmp_app}" "${INSTALL_PATH}"
     rm -f "${tmp_app}"

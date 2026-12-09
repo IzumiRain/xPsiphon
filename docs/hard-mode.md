@@ -57,16 +57,49 @@ Mode is stored in `/etc/psiphon/configs/state.json` as `mode: "normal"` or
 that is not in the state file defaults to `normal` and active, preserving the
 pre-2.3 behaviour.
 
+Beast mode is a separate boolean in the same file (`beast: true|false`), so a
+hard location can also be aggressive. See below.
+
 Changing mode does **not** rewrite the operator config
 `/etc/psiphon/configs/psiphon.<CODE>.config`. For a hard start, the manager
 reads that file, applies an overlay, and writes a private runtime copy at:
 
 ```text
 /run/xpsiphon/psiphon.<CODE>.hard.config      # 0600, removed on stop
+/run/xpsiphon/psiphon.<CODE>.beast.config     # 0600, removed on stop
 ```
+
+The name follows the selected modes: a hard or hard+beast location writes
+`.hard.config`; a beast-only location writes `.beast.config`. Whichever file
+is no longer used is deleted on the next start.
 
 Stopping the location removes the runtime copy. Starting it again in normal mode
 does not use the hard overlay or the hard binary.
+
+## Beast mode on top of hard mode
+
+`AggressiveEstablishment` is fork-only, so beast needs the same core as hard
+mode. Enabling it on a hard location keeps CDN fronting and adds aggressive
+establishment; enabling it on a normal location uses every protocol
+aggressively. Both overlays are merged into one runtime file:
+
+```bash
+sudo xp beast US on
+sudo xp beast US off
+xp beast status
+```
+
+```json
+{
+  "AggressiveEstablishment": true,
+  "ConnectionWorkerPoolSize": 30,
+  "EmitDiagnosticNotices": true
+}
+```
+
+Beast mode raises the Go heap soft limit from `128MiB` to `192MiB` because it
+opens many candidates at once, and it restarts the location's candidates as
+soon as one protocol answers. Restart the location to apply the change.
 
 ## What the overlay sets
 

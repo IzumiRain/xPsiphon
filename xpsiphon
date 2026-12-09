@@ -9,7 +9,10 @@ Designed for Ubuntu servers with only Python 3 standard library available.
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -17,6 +20,7 @@ import secrets
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -30,7 +34,7 @@ from typing import Sequence
 from urllib.parse import parse_qs, urlparse
 
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 APP_NAME = "xpsiphon"
 SHORT_NAME = "xp"
 SERVICE_NAME = "xpsiphon.service"
@@ -41,11 +45,21 @@ DEFAULT_DATA_DIR = "/tmp/psiphon"
 DEFAULT_LOG_DIR = "/var/log/xpsiphon"
 DEFAULT_RUN_DIR = "/run/xpsiphon"
 DEFAULT_SERVICE_PATH = f"/etc/systemd/system/{SERVICE_NAME}"
+UNIT_TEMPLATE_NAME = "xpsiphon@.service"
 GITHUB_REPO = os.environ.get("XPSIPHON_GITHUB_REPO", "IzumiRain/xPsiphon")
 GITHUB_REF = os.environ.get("XPSIPHON_GITHUB_REF", "main")
 RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_REF}"
 INSTALLER_URL = f"{RAW_BASE}/install.sh"
 ONE_LINE_INSTALL = f"bash <(curl -fsSL {INSTALLER_URL})"
+VERSION_MANIFEST_URL = os.environ.get(
+    "XPSIPHON_VERSION_URL",
+    f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json",
+)
+RELEASE_MANIFEST_SCHEMA = 1
+RELEASE_PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAdPAvUxSEQaEaegTrpdi+1potyetAYmLGUmS+PfbYwBw=
+-----END PUBLIC KEY-----
+"""
 DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1048576"
 API_SERVICE_NAME = "xpsiphon-api.service"
@@ -220,27 +234,33 @@ def env_path(name: str, default: str) -> Path:
     return Path(os.environ.get(name, default)).expanduser()
 
 
-def go_runtime_env() -> dict[str, str]:
-    """Optional Go runtime tuning for the tunnel processes.
+def go_runtime_env(beast: bool | None = None) -> dict[str, str]:
+    """Bounded Go runtime settings for every tunnel process.
 
-    Off by default: the Go runtime's own defaults are a safe baseline, and
-    forcing an aggressive GC or a hard memory limit can raise CPU use on small
-    servers. Operators who want to trade CPU for a smaller resident set can
-    opt in per install:
+    Each location is a separate Go process. Letting every process default to
+    one worker per host CPU multiplies scheduler and GC overhead when many
+    locations run, without improving tunnel throughput. Cap GOMAXPROCS at four
+    by default and use a soft per-process heap limit so an idle or overloaded
+    core cannot grow without bound. Both values remain operator-overridable:
 
+        XPSIPHON_GOMAXPROCS=2
+        XPSIPHON_GOMEMLIMIT=96MiB
         XPSIPHON_GOGC=50
-        XPSIPHON_GOMEMLIMIT=45MiB
 
-    An explicit XPSIPHON_* value wins over an inherited GOGC/GOMEMLIMIT, so the
-    manager's own setting is always the one that takes effect.
+    Beast mode deliberately uses a slightly larger heap because its aggressive
+    establishment opens many candidates at once. GOMEMLIMIT is soft: reaching
+    it makes Go collect more often instead of killing the process.
     """
     env: dict[str, str] = {}
+    default_procs = min(4, max(1, os.cpu_count() or 1))
+    gomaxprocs = os.environ.get("XPSIPHON_GOMAXPROCS", "").strip() or str(default_procs)
+    env["GOMAXPROCS"] = gomaxprocs
+    default_limit = "192MiB" if beast else "128MiB"
+    gomemlimit = os.environ.get("XPSIPHON_GOMEMLIMIT", "").strip() or default_limit
+    env["GOMEMLIMIT"] = gomemlimit
     gogc = os.environ.get("XPSIPHON_GOGC", "").strip()
     if gogc:
         env["GOGC"] = gogc
-    gomemlimit = os.environ.get("XPSIPHON_GOMEMLIMIT", "").strip()
-    if gomemlimit:
-        env["GOMEMLIMIT"] = gomemlimit
     return env
 
 
@@ -422,14 +442,25 @@ def save_location_state(paths: Paths, state: dict) -> None:
     write_private_json(location_state_path(paths), {"version": 1, "locations": state.get("locations", {})})
 
 
-def location_settings(paths: Paths, code: str) -> tuple[str, bool]:
+def location_options(paths: Paths, code: str) -> tuple[str, bool, bool]:
+    """Read mode, autostart, and beast in one state-file load."""
     entry = load_location_state(paths)["locations"].get(code, {})
     if not isinstance(entry, dict):
         entry = {}
     mode = str(entry.get("mode", "normal")).lower()
     if mode not in {"normal", "hard"}:
         mode = "normal"
-    return mode, bool(entry.get("autostart", True))
+    return mode, bool(entry.get("autostart", True)), bool(entry.get("beast", False))
+
+
+def location_settings(paths: Paths, code: str) -> tuple[str, bool]:
+    mode, autostart, _ = location_options(paths, code)
+    return mode, autostart
+
+
+def location_beast(paths: Paths, code: str) -> bool:
+    """Beast mode is a per-location toggle on top of normal or hard mode."""
+    return location_options(paths, code)[2]
 
 
 def update_location_settings(paths: Paths, code: str, **changes: object) -> None:
@@ -923,6 +954,10 @@ def hard_runtime_config(paths: Paths, location: Location) -> Path:
     return paths.run_dir / f"psiphon.{location.code}.hard.config"
 
 
+def beast_runtime_config(paths: Paths, location: Location) -> Path:
+    return paths.run_dir / f"psiphon.{location.code}.beast.config"
+
+
 def hard_dial_overrides() -> list[dict]:
     """Static bootstrap routes matching the shirokhorshid Android client."""
     overrides: list[dict] = [
@@ -972,32 +1007,69 @@ def hard_config_overlay() -> dict:
     }
 
 
-def write_hard_runtime_config(paths: Paths, location: Location) -> Path:
-    """Write a private runtime-only config, leaving the operator config untouched."""
+def beast_config_overlay() -> dict:
+    """Fork-only aggressive establishment: one candidate per protocol."""
+    return {
+        "AggressiveEstablishment": True,
+        "ConnectionWorkerPoolSize": 30,
+        "EmitDiagnosticNotices": True,
+    }
+
+
+def write_runtime_config(paths: Paths, location: Location, hard: bool, beast: bool) -> Path:
+    """Write the effective config for hard and/or beast mode.
+
+    The operator's base config is never rewritten. Hard and beast are
+    independent toggles: beast on a hard location keeps CDN fronting and adds
+    aggressive establishment; beast on a normal location uses every protocol.
+    """
+    if not hard and not beast:
+        remove_runtime_configs(paths, location)
+        return location.config_path
     data = read_json_config(location.config_path)
-    data.update(hard_config_overlay())
-    path = hard_runtime_config(paths, location)
+    if hard:
+        data.update(hard_config_overlay())
+    if beast:
+        data.update(beast_config_overlay())
+    path = hard_runtime_config(paths, location) if hard else beast_runtime_config(paths, location)
     write_private_json(path, data)
+    stale = beast_runtime_config(paths, location) if hard else hard_runtime_config(paths, location)
+    stale.unlink(missing_ok=True)
     return path
+
+
+def write_hard_runtime_config(paths: Paths, location: Location) -> Path:
+    """Backward-compatible helper for callers that only need hard mode."""
+    return write_runtime_config(paths, location, hard=True, beast=location_beast(paths, location.code))
 
 
 def remove_hard_runtime_config(paths: Paths, location: Location) -> None:
     hard_runtime_config(paths, location).unlink(missing_ok=True)
 
 
+def remove_runtime_configs(paths: Paths, location: Location) -> None:
+    hard_runtime_config(paths, location).unlink(missing_ok=True)
+    beast_runtime_config(paths, location).unlink(missing_ok=True)
+
+
 def hard_binary_problem(paths: Paths) -> str | None:
     if not paths.hard_bin.exists():
         return (
-            f"hard Psiphon core not found: {paths.hard_bin}\n"
-            "Install it with the bootstrap installer flag --hard-core /path/to/psiphon-tunnel-core-hard"
+            f"fork Psiphon core not found: {paths.hard_bin}\n"
+            "Hard and beast modes need the shirokhorshid fork; install it with "
+            "--hard-core /path/to/psiphon-tunnel-core-hard"
         )
     if not os.access(paths.hard_bin, os.X_OK):
-        return f"hard Psiphon core is not executable: {paths.hard_bin}"
+        return f"fork Psiphon core is not executable: {paths.hard_bin}"
     return None
 
 
 def allowed_config_paths(paths: Paths, location: Location) -> set[str]:
-    return {str(location.config_path), str(hard_runtime_config(paths, location))}
+    return {
+        str(location.config_path),
+        str(hard_runtime_config(paths, location)),
+        str(beast_runtime_config(paths, location)),
+    }
 
 
 def allowed_binaries(paths: Paths) -> set[str]:
@@ -1054,30 +1126,53 @@ def pid_from_file(paths: Paths, location: Location) -> int | None:
     return None
 
 
-def pgrep_by_config(paths: Paths, location: Location) -> list[int]:
+def running_pids_map(paths: Paths, locations: Sequence[Location]) -> dict[str, list[int]]:
+    """Find every running location with one /proc/cmdline pass.
+
+    status, the API and the panel used to scan all of /proc once per location.
+    On a host with 29 tunnels and hundreds of processes that is a needless CPU
+    cost, so build the config-path lookup once and match every pid in a single
+    pass. A pid is only attributed to a location when both the binary and one
+    of that location's config paths appear in its command line.
+    """
+    result: dict[str, list[int]] = {location.code: [] for location in locations}
     proc_root = Path("/proc")
     if not proc_root.exists():
-        return []
+        return result
 
-    pids: list[int] = []
+    config_to_code: dict[str, str] = {}
+    for location in locations:
+        for path in allowed_config_paths(paths, location):
+            config_to_code[path] = location.code
+    binaries = allowed_binaries(paths)
+
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        if pid_matches_location(pid, paths, location):
-            pids.append(pid)
-    return sorted(pids)
+        cmdline = read_proc_cmdline(pid)
+        if not cmdline or not any(binary in cmdline for binary in binaries):
+            continue
+        for config_path, code in config_to_code.items():
+            if config_path in cmdline:
+                if pid not in result[code]:
+                    result[code].append(pid)
+                break
+
+    for location in locations:
+        file_pid = pid_from_file(paths, location)
+        if file_pid is not None and file_pid not in result[location.code]:
+            result[location.code].append(file_pid)
+        result[location.code].sort()
+    return result
+
+
+def pgrep_by_config(paths: Paths, location: Location) -> list[int]:
+    return running_pids_map(paths, [location]).get(location.code, [])
 
 
 def running_pids(paths: Paths, location: Location) -> list[int]:
-    pids: list[int] = []
-    file_pid = pid_from_file(paths, location)
-    if file_pid is not None:
-        pids.append(file_pid)
-    for pid in pgrep_by_config(paths, location):
-        if pid not in pids:
-            pids.append(pid)
-    return pids
+    return running_pids_map(paths, [location]).get(location.code, [])
 
 
 def proc_cpu_ticks() -> int:
@@ -1356,13 +1451,13 @@ def can_connect(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
-def status_rows(paths: Paths, locations: Sequence[Location]) -> tuple[list[list[str]], float, float, int]:
-    all_pids: list[int] = []
-    location_pids: dict[str, list[int]] = {}
-    for location in locations:
-        pids = running_pids(paths, location)
-        location_pids[location.code] = pids
-        all_pids.extend(pids)
+def status_rows(
+    paths: Paths,
+    locations: Sequence[Location],
+    pids_map: dict[str, list[int]] | None = None,
+) -> tuple[list[list[str]], float, float, int]:
+    location_pids = pids_map if pids_map is not None else running_pids_map(paths, locations)
+    all_pids = [pid for location in locations for pid in location_pids.get(location.code, [])]
 
     proc_info = ps_rows(all_pids)
     rows: list[list[str]] = []
@@ -1371,7 +1466,7 @@ def status_rows(paths: Paths, locations: Sequence[Location]) -> tuple[list[list[
     running_count = 0
 
     for location in locations:
-        pids = location_pids[location.code]
+        pids = location_pids.get(location.code, [])
         if not pids:
             rows.append([
                 location.code,
@@ -1549,11 +1644,16 @@ def tunnel_state_from_log(path: Path) -> dict:
     return state
 
 
-def tunnel_rows(paths: Paths, locations: Sequence[Location]) -> list[list[str]]:
+def tunnel_rows(
+    paths: Paths,
+    locations: Sequence[Location],
+    pids_map: dict[str, list[int]] | None = None,
+) -> list[list[str]]:
     """Tunnel table rows for running locations only (stale logs are ignored)."""
+    location_pids = pids_map if pids_map is not None else running_pids_map(paths, locations)
     rows: list[list[str]] = []
     for location in locations:
-        if not running_pids(paths, location):
+        if not location_pids.get(location.code):
             continue
         state = tunnel_state_from_log(log_file(paths, location))
         if state["connected"]:
@@ -1588,7 +1688,9 @@ def print_status(paths: Paths) -> int:
     cache = load_region_cache(paths)
     overview = []
     for location in locations:
-        mode, autostart = location_settings(paths, location.code)
+        mode, autostart, beast = location_options(paths, location.code)
+        if beast:
+            mode = f"{mode}+beast"
         overview.append([
             location.code,
             mode,
@@ -1597,9 +1699,10 @@ def print_status(paths: Paths) -> int:
         ])
     print(table(["Loc", "Mode", "Auto", "Available"], overview))
     print()
-    rows, total_cpu, total_mem, running_count = status_rows(paths, locations)
+    pids_map = running_pids_map(paths, locations)
+    rows, total_cpu, total_mem, running_count = status_rows(paths, locations, pids_map)
     print(table(["Loc", "State", "PID", "CPU%", "MEM%", "RSS", "Uptime", "SOCKS", "HTTP"], rows))
-    tunnel = tunnel_rows(paths, locations)
+    tunnel = tunnel_rows(paths, locations, pids_map)
     if tunnel:
         print()
         print(table(["Loc", "Tunnel", "Exit region", "Transport", "Last error"], tunnel))
@@ -1917,12 +2020,122 @@ def command_test(
     return 0 if failures == 0 else 1
 
 
-def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
-    ensure_dirs(paths)
-    pids = running_pids(paths, location)
-    if pids:
-        return False, f"{location.code}: already running (PID {', '.join(str(pid) for pid in pids)})"
+def benchmark_score(median_ms: float, speed_bps: float | None) -> float:
+    """Prefer consistently low latency; speed is a small tie-breaker."""
+    latency_score = 1000.0 / (1.0 + max(median_ms, 0.0) / 100.0)
+    speed_mbps = (speed_bps or 0.0) / 125000.0
+    return round(latency_score + min(speed_mbps, 200.0), 2)
 
+
+def command_benchmark(
+    paths: Paths,
+    target: str,
+    samples: int,
+    timeout: int,
+    include_speed: bool,
+    json_output: bool,
+) -> int:
+    """Rank live locations with repeated latency samples and optional speed.
+
+    Only already-running tunnels are touched: AUTO benchmarking must never
+    start 29 cores just to print a table. The highest score wins only when it
+    completed every sample, so a flaky one-off fast result cannot win.
+    """
+    locations = resolve_locations(paths, target)
+    pids_map = running_pids_map(paths, locations)
+    live = [location for location in locations if pids_map.get(location.code)]
+    if not live:
+        print_warning("no running locations to benchmark; start a tunnel first")
+        return 1
+    if not shutil.which("curl"):
+        print_warning("curl is required for benchmarking")
+        return 1
+
+    samples = max(1, min(samples, 10))
+    results: list[dict] = []
+    for location in live:
+        latencies: list[int] = []
+        failures = 0
+        http_code = None
+        for _ in range(samples):
+            result = test_location_once(location, DEFAULT_TEST_URL, DEFAULT_SPEED_URL, timeout, False)
+            http_code = result.get("http_code") or http_code
+            if result.get("ok") and isinstance(result.get("latency_ms"), int):
+                latencies.append(int(result["latency_ms"]))
+            else:
+                failures += 1
+            time.sleep(0.15)
+        speed_bps: float | None = None
+        if include_speed and latencies:
+            speed_result = test_location_once(location, DEFAULT_TEST_URL, DEFAULT_SPEED_URL, timeout, True)
+            if speed_result.get("ok") and isinstance(speed_result.get("speed_bps"), (int, float)):
+                speed_bps = float(speed_result["speed_bps"])
+        if latencies:
+            median_ms = float(statistics.median(latencies))
+            jitter_ms = float(max(latencies) - min(latencies))
+            score = benchmark_score(median_ms, speed_bps)
+        else:
+            median_ms = 0.0
+            jitter_ms = 0.0
+            score = 0.0
+        results.append(
+            {
+                "code": location.code,
+                "socks": location.socks_port,
+                "http_code": http_code,
+                "median_ms": round(median_ms, 1) if latencies else None,
+                "jitter_ms": round(jitter_ms, 1) if latencies else None,
+                "speed_bps": speed_bps,
+                "score": score,
+                "ok_samples": len(latencies),
+                "failures": failures,
+            }
+        )
+    results.sort(key=lambda item: (item["score"], -item["failures"]), reverse=True)
+
+    if json_output:
+        print(json.dumps({"ok": True, "samples": samples, "results": results}, indent=2))
+        return 0
+
+    print(Color.bold(Color.cyan("xPsiphon Smart AUTO Benchmark")))
+    print(f"Samples: {samples} | Target: {target}")
+    print()
+    rows: list[list[str]] = []
+    for index, item in enumerate(results, start=1):
+        if item["median_ms"] is None:
+            result_text = Color.red("unreachable")
+            latency = "-"
+            jitter = "-"
+        else:
+            result_text = Color.green("ok") if item["failures"] == 0 else Color.yellow(f"{item['failures']} failed")
+            latency = f"{item['median_ms']} ms"
+            jitter = f"{item['jitter_ms']} ms"
+        speed = speed_human(item["speed_bps"]) if item["speed_bps"] is not None else "-"
+        rows.append(
+            [
+                str(index),
+                item["code"],
+                item["socks"],
+                latency,
+                jitter,
+                speed,
+                f"{item['score']:.1f}",
+                result_text,
+            ]
+        )
+    print(table(["#", "Loc", "SOCKS", "Median", "Jitter", "Speed", "Score", "Result"], rows))
+    if results and results[0]["score"] > 0:
+        print()
+        print(f"Best live tunnel right now: {Color.green(results[0]['code'])}")
+        print("This is a recommendation only; no config or firewall rule was changed.")
+    return 0
+
+
+def location_launch_plan(
+    paths: Paths,
+    location: Location,
+) -> tuple[bool, str, list[str], dict[str, str], Path]:
+    """Validate paths and build the foreground exec plan for one location."""
     for kind, value in (("SOCKS", location.socks_port), ("HTTP", location.http_port)):
         if not value.isdigit():
             continue
@@ -1932,15 +2145,19 @@ def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
                 False,
                 f"{location.code}: {kind} port {port} is already in use by another process; "
                 f"change it with 'sudo {APP_NAME} port {location.code} --socks 1200 --http 8200'",
+                [],
+                {},
+                Path(),
             )
 
-    mode, _ = location_settings(paths, location.code)
+    mode, _, beast = location_options(paths, location.code)
     hard = mode == "hard"
-    binary = paths.hard_bin if hard else paths.psiphon_bin
-    if hard:
+    fork = hard or beast
+    binary = paths.hard_bin if fork else paths.psiphon_bin
+    if fork:
         problem = hard_binary_problem(paths)
         if problem:
-            return False, f"{location.code}: {problem}"
+            return False, f"{location.code}: {problem}", [], {}, Path()
     else:
         if not paths.psiphon_bin.exists():
             raise SystemExit(
@@ -1959,14 +2176,10 @@ def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
     log_path = log_file(paths, location)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if hard:
-        try:
-            config_path = write_hard_runtime_config(paths, location)
-        except (OSError, ValueError) as exc:
-            return False, f"{location.code}: cannot prepare hard config: {exc}"
-    else:
-        config_path = location.config_path
-        remove_hard_runtime_config(paths, location)
+    try:
+        config_path = write_runtime_config(paths, location, hard=hard, beast=beast)
+    except (OSError, ValueError) as exc:
+        return False, f"{location.code}: cannot prepare runtime config: {exc}", [], {}, Path()
 
     args = [
         str(binary),
@@ -1976,7 +2189,19 @@ def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
         str(root),
     ]
     env = os.environ.copy()
-    env.update(go_runtime_env())
+    env.update(go_runtime_env(beast=beast))
+    return True, "", args, env, log_path
+
+
+def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
+    ensure_dirs(paths)
+    pids = running_pids(paths, location)
+    if pids:
+        return False, f"{location.code}: already running (PID {', '.join(str(pid) for pid in pids)})"
+
+    ok, message, args, env, log_path = location_launch_plan(paths, location)
+    if not ok:
+        return False, message
     try:
         with log_path.open("ab", buffering=0) as log_handle:
             process = subprocess.Popen(
@@ -1988,13 +2213,55 @@ def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
                 env=env,
             )
     except OSError as exc:
-        if hard:
-            remove_hard_runtime_config(paths, location)
-        return False, f"{location.code}: could not start {binary}: {exc}"
+        remove_runtime_configs(paths, location)
+        return False, f"{location.code}: could not start {args[0]}: {exc}"
 
     pid_file(paths, location).write_text(f"{process.pid}\n", encoding="utf-8")
-    mode_note = " | hard/CDN" if hard else ""
+    mode, _, beast = location_options(paths, location.code)
+    notes = []
+    if mode == "hard":
+        notes.append("hard/CDN")
+    if beast:
+        notes.append("beast")
+    mode_note = f" | {'+'.join(notes)}" if notes else ""
     return True, f"{location.code}: started PID {process.pid}{mode_note} | log {log_path}"
+
+
+def run_location_foreground(paths: Paths, target: str) -> int:
+    """Exec one core in the foreground for the xpsiphon@.service template."""
+    require_root("running a per-location systemd unit")
+    location = resolve_locations(paths, target)[0]
+    pids = running_pids(paths, location)
+    if pids:
+        print_error(f"{location.code}: already running (PID {', '.join(str(pid) for pid in pids)})")
+        return 1
+    ok, message, args, env, log_path = location_launch_plan(paths, location)
+    if not ok:
+        print_error(message)
+        return 1
+
+    pid_file(paths, location).write_text(f"{os.getpid()}\n", encoding="utf-8")
+    try:
+        log_handle = log_path.open("ab", buffering=0)
+        os.dup2(log_handle.fileno(), sys.stdout.fileno())
+        os.dup2(log_handle.fileno(), sys.stderr.fileno())
+        os.execvpe(args[0], args, env)
+    except OSError as exc:
+        pid_file(paths, location).unlink(missing_ok=True)
+        remove_runtime_configs(paths, location)
+        print_error(f"{location.code}: could not exec {args[0]}: {exc}")
+        return 1
+    return 0
+
+
+def cleanup_location_runtime(paths: Paths, target: str) -> int:
+    """ExecStopPost helper: remove the private runtime config and pid file."""
+    location = resolve_locations(paths, target)[0]
+    if running_pids(paths, location):
+        return 0
+    pid_file(paths, location).unlink(missing_ok=True)
+    remove_runtime_configs(paths, location)
+    return 0
 
 
 def stop_pid(pid: int, timeout: float = 8.0) -> bool:
@@ -2024,7 +2291,7 @@ def stop_location(paths: Paths, location: Location) -> tuple[bool, str]:
     pids = running_pids(paths, location)
     if not pids:
         pid_file(paths, location).unlink(missing_ok=True)
-        remove_hard_runtime_config(paths, location)
+        remove_runtime_configs(paths, location)
         return False, f"{location.code}: already stopped"
 
     stopped: list[int] = []
@@ -2032,7 +2299,7 @@ def stop_location(paths: Paths, location: Location) -> tuple[bool, str]:
         if stop_pid(pid):
             stopped.append(pid)
     pid_file(paths, location).unlink(missing_ok=True)
-    remove_hard_runtime_config(paths, location)
+    remove_runtime_configs(paths, location)
     if stopped:
         return True, f"{location.code}: stopped PID {', '.join(str(pid) for pid in stopped)}"
     return False, f"{location.code}: no processes stopped"
@@ -2180,9 +2447,15 @@ def service_unit(paths: Paths) -> str:
     # Forward the opt-in Go tuning so autostarted tunnels behave like manually
     # started ones. Emit XPSIPHON_* so the manager applies its normal
     # precedence (explicit override wins) rather than relying on inheritance.
-    for source in ("XPSIPHON_GOGC", "XPSIPHON_GOMEMLIMIT"):
+    for source, pattern in (
+        ("XPSIPHON_GOMAXPROCS", r"[0-9]+"),
+        ("XPSIPHON_GOMEMLIMIT", r"[0-9]+[A-Za-z]*"),
+        ("XPSIPHON_GOGC", r"[0-9]+"),
+    ):
         value = os.environ.get(source, "").strip()
         if value:
+            if not re.fullmatch(pattern, value):
+                raise SystemExit(f"invalid value for {source}: {value}")
             environment_lines.append(f'Environment="{source}={value}"')
     return "\n".join(
         [
@@ -2230,6 +2503,13 @@ def autostart_on(paths: Paths) -> int:
     require_root("enabling autostart")
     if not systemd_available():
         raise SystemExit("systemd is not available on this host")
+    active_units = enabled_per_location_units(paths)
+    if active_units:
+        raise SystemExit(
+            "per-location units are already enabled for: "
+            + ", ".join(active_units)
+            + ". Disable them with 'sudo xpsiphon unit disable all' first."
+        )
     paths.service_path.write_text(service_unit(paths), encoding="utf-8")
     result = systemctl("daemon-reload")
     if result.returncode != 0:
@@ -2252,6 +2532,216 @@ def autostart_off(paths: Paths) -> int:
     if result.returncode != 0:
         raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
     print("autostart disabled")
+    return 0
+
+
+def per_location_unit_path(paths: Paths) -> Path:
+    return paths.service_path.parent / UNIT_TEMPLATE_NAME
+
+
+def per_location_unit(code: str) -> str:
+    return f"xpsiphon@{code}.service"
+
+
+def _systemd_unit_value(name: str, default: str, pattern: str) -> str:
+    value = os.environ.get(name, "").strip() or default
+    if not re.fullmatch(pattern, value):
+        raise SystemExit(f"invalid systemd value for {name}: {value}")
+    return value
+
+
+def per_location_unit_template(paths: Paths) -> str:
+    """A systemd template that supervises exactly one Psiphon process.
+
+    The manager runs the core in the foreground for this unit, so systemd owns
+    the PID, can restart crashes, and can apply per-location resource limits.
+    This is deliberately separate from xpsiphon.service, which starts every
+    autostart location from one manager process.
+    """
+    environment_lines = [
+        f'Environment="XPSIPHON_BIN={paths.psiphon_bin}"',
+        f'Environment="XPSIPHON_HARD_BIN={paths.hard_bin}"',
+        f'Environment="XPSIPHON_CONF_DIR={paths.conf_dir}"',
+        f'Environment="XPSIPHON_DATA_DIR={paths.data_dir}"',
+        f'Environment="XPSIPHON_LOG_DIR={paths.log_dir}"',
+        f'Environment="XPSIPHON_RUN_DIR={paths.run_dir}"',
+        f'Environment="XPSIPHON_COMMAND={paths.command_path}"',
+    ]
+    for source, pattern in (
+        ("XPSIPHON_GOMAXPROCS", r"[0-9]+"),
+        ("XPSIPHON_GOMEMLIMIT", r"[0-9]+[A-Za-z]*"),
+        ("XPSIPHON_GOGC", r"[0-9]+"),
+    ):
+        value = os.environ.get(source, "").strip()
+        if value:
+            if not re.fullmatch(pattern, value):
+                raise SystemExit(f"invalid value for {source}: {value}")
+            environment_lines.append(f'Environment="{source}={value}"')
+    memory_high = _systemd_unit_value("XPSIPHON_UNIT_MEMORY_HIGH", "160M", r"[0-9]+[KMG]?")
+    memory_max = _systemd_unit_value("XPSIPHON_UNIT_MEMORY_MAX", "256M", r"[0-9]+[KMG]?")
+    tasks_max = _systemd_unit_value("XPSIPHON_UNIT_TASKS_MAX", "256", r"[0-9]+")
+    cpu_weight = _systemd_unit_value("XPSIPHON_UNIT_CPU_WEIGHT", "50", r"[0-9]+")
+    resource_lines = [
+        "Nice=10",
+        f"CPUWeight={cpu_weight}",
+        f"TasksMax={tasks_max}",
+        f"MemoryHigh={memory_high}",
+        f"MemoryMax={memory_max}",
+    ]
+    cpu_quota = os.environ.get("XPSIPHON_UNIT_CPU_QUOTA", "").strip()
+    if cpu_quota:
+        if not re.fullmatch(r"[0-9]+%", cpu_quota):
+            raise SystemExit(f"invalid systemd value for XPSIPHON_UNIT_CPU_QUOTA: {cpu_quota}")
+        resource_lines.append(f"CPUQuota={cpu_quota}")
+    return "\n".join(
+        [
+            "[Unit]",
+            "Description=xPsiphon tunnel %i",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "StartLimitIntervalSec=300",
+            "StartLimitBurst=5",
+            "",
+            "[Service]",
+            "Type=simple",
+            *environment_lines,
+            *resource_lines,
+            *sandbox_directives([paths.data_dir, paths.log_dir, paths.run_dir]),
+            "Restart=on-failure",
+            "RestartSec=5",
+            "TimeoutStopSec=20",
+            "KillMode=mixed",
+            f'ExecStart="{paths.command_path}" __run-location %i',
+            f'ExecStopPost="{paths.command_path}" __cleanup-location %i',
+            "",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "",
+        ]
+    )
+
+
+def unit_instance_targets(paths: Paths, target: str) -> list[Location]:
+    return resolve_locations(paths, target)
+
+
+def unit_enabled(paths: Paths, code: str) -> bool:
+    if not per_location_unit_path(paths).exists() or not systemd_available():
+        return False
+    result = systemctl("is-enabled", per_location_unit(code))
+    return result.returncode == 0
+
+
+def unit_active(code: str) -> bool:
+    if not systemd_available():
+        return False
+    result = systemctl("is-active", per_location_unit(code))
+    return result.stdout.strip() == "active"
+
+
+def enabled_per_location_units(paths: Paths) -> list[str]:
+    if not per_location_unit_path(paths).exists() or not systemd_available():
+        return []
+    return [location.code for location in discover_locations(paths) if unit_enabled(paths, location.code)]
+
+
+def install_per_location_template(paths: Paths) -> None:
+    require_root("installing per-location systemd units")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    per_location_unit_path(paths).write_text(per_location_unit_template(paths), encoding="utf-8")
+    result = systemctl("daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+
+
+def command_unit(
+    paths: Paths,
+    action: str,
+    target: str | None,
+    no_start: bool,
+) -> int:
+    action = action.lower()
+    if action == "install":
+        install_per_location_template(paths)
+        print(f"per-location unit template installed: {per_location_unit_path(paths)}")
+        print(f"Enable a location with: sudo {APP_NAME} unit enable US")
+        return 0
+
+    if action == "list":
+        rows: list[list[str]] = []
+        for location in discover_locations(paths):
+            rows.append(
+                [
+                    location.code,
+                    "enabled" if unit_enabled(paths, location.code) else "disabled",
+                    "active" if unit_active(location.code) else "inactive",
+                    per_location_unit(location.code),
+                ]
+            )
+        print(table(["Loc", "Boot", "Service", "Unit"], rows))
+        return 0
+
+    if action == "remove":
+        require_root("removing per-location units")
+        if not systemd_available():
+            raise SystemExit("systemd is not available on this host")
+        for location in discover_locations(paths):
+            unit = per_location_unit(location.code)
+            systemctl("disable", "--now", unit)
+        per_location_unit_path(paths).unlink(missing_ok=True)
+        result = systemctl("daemon-reload")
+        if result.returncode != 0:
+            raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+        print("per-location units removed")
+        return 0
+
+    if action not in {"enable", "disable", "start", "stop", "restart", "status"}:
+        raise SystemExit(f"unknown unit action: {action}")
+    if not target:
+        raise SystemExit(f"unit {action} requires a location code or all")
+
+    if action in {"enable", "disable"}:
+        require_root(f"{action} per-location units")
+        if not systemd_available():
+            raise SystemExit("systemd is not available on this host")
+        if action == "enable":
+            enabled, state = autostart_status(paths)
+            if enabled:
+                raise SystemExit(
+                    f"{SERVICE_NAME} autostart is already enabled ({state}); per-location units and "
+                    "the global service must not both start tunnels. Run 'sudo xpsiphon autostart off' first."
+                )
+            install_per_location_template(paths)
+        for location in unit_instance_targets(paths, target):
+            unit = per_location_unit(location.code)
+            args = ["enable", unit] if no_start else ["enable", "--now", unit]
+            result = systemctl(*(args if action == "enable" else ["disable", "--now", unit]))
+            if result.returncode != 0:
+                raise SystemExit(result.stderr.strip() or f"systemctl {action} {unit} failed")
+            print(f"{location.code}: per-location unit {action}d ({unit})")
+        return 0
+
+    if action == "status":
+        locations = unit_instance_targets(paths, target)
+        for location in locations:
+            unit = per_location_unit(location.code)
+            result = systemctl("status", "--no-pager", "--lines=12", unit)
+            print(f"== {unit} ==")
+            print((result.stdout or result.stderr).rstrip())
+        return 0
+
+    require_root(f"{action} per-location units")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    if not per_location_unit_path(paths).exists():
+        raise SystemExit(f"unit template is not installed; run 'sudo {APP_NAME} unit install' first")
+    for location in unit_instance_targets(paths, target):
+        unit = per_location_unit(location.code)
+        result = systemctl(action, unit)
+        if result.returncode != 0:
+            raise SystemExit(result.stderr.strip() or f"systemctl {action} {unit} failed")
+        print(f"{location.code}: {action} {unit}")
     return 0
 
 
@@ -2412,14 +2902,18 @@ def doctor_checks(paths: Paths) -> list[tuple[str, bool, str]]:
             scan_age_text(cache) if cache else "not run yet (optional; sudo xpsiphon locations refresh)",
         )
     )
-    hard_locations = [loc.code for loc in locations if location_settings(paths, loc.code)[0] == "hard"]
-    if hard_locations:
+    fork_locations = []
+    for loc in locations:
+        mode, _, beast = location_options(paths, loc.code)
+        if mode == "hard" or beast:
+            fork_locations.append(loc.code)
+    if fork_locations:
         hard_problem = hard_binary_problem(paths)
         checks.append(
             (
-                "Hard core for hard-mode locations",
+                "Fork core for hard/beast locations",
                 hard_problem is None,
-                hard_problem or f"{paths.hard_bin} ({len(hard_locations)} location(s))",
+                hard_problem or f"{paths.hard_bin} ({len(fork_locations)} location(s))",
             )
         )
     checks.append(("curl available", shutil.which("curl") is not None, shutil.which("curl") or "missing"))
@@ -2682,6 +3176,9 @@ def build_parser() -> argparse.ArgumentParser:
               xpsiphon locations
               sudo xpsiphon locations refresh
               sudo xpsiphon mode US hard
+              sudo xpsiphon beast US on
+              sudo xpsiphon unit enable US
+              sudo xpsiphon benchmark
               sudo xpsiphon api start
               xpsiphon api status
             """
@@ -2694,6 +3191,10 @@ def build_parser() -> argparse.ArgumentParser:
     mode = subparsers.add_parser("mode", help="set normal or hard (CDN fronting) mode for a location")
     mode.add_argument("target", help="location code or all")
     mode.add_argument("mode", choices=["normal", "hard"], help="connection mode")
+
+    beast = subparsers.add_parser("beast", help="enable fork-only AggressiveEstablishment for a location")
+    beast.add_argument("target", nargs="?", default="all", help="location code or all")
+    beast.add_argument("action", choices=["status", "on", "off"], nargs="?", default="status", help="beast action")
 
     start = subparsers.add_parser("start", help="start one location or all")
     start.add_argument("--autostart", action="store_true", help=argparse.SUPPRESS)
@@ -2713,6 +3214,17 @@ def build_parser() -> argparse.ArgumentParser:
     autostart = subparsers.add_parser("autostart", help="manage systemd autostart")
     autostart.add_argument("action", choices=["status", "on", "off", "toggle"], help="autostart action")
 
+    unit = subparsers.add_parser("unit", help="manage independent per-location systemd units")
+    unit.add_argument(
+        "action",
+        choices=["list", "install", "remove", "enable", "disable", "start", "stop", "restart", "status"],
+        nargs="?",
+        default="list",
+        help="unit action",
+    )
+    unit.add_argument("target", nargs="?", help="location code or all")
+    unit.add_argument("--no-start", action="store_true", help="with enable: do not start the unit now")
+
     test = subparsers.add_parser("test", help="test tunnel latency and download speed through SOCKS proxies")
     test.add_argument("target", nargs="?", default="all", help="location code or all")
     test.add_argument("--url", default=os.environ.get("XPSIPHON_TEST_URL", DEFAULT_TEST_URL), help="URL for latency test")
@@ -2726,6 +3238,22 @@ def build_parser() -> argparse.ArgumentParser:
     speed.add_argument("--speed-url", default=os.environ.get("XPSIPHON_SPEED_URL", DEFAULT_SPEED_URL), help="URL for speed test")
     speed.add_argument("--timeout", type=int, default=20, help="curl timeout per request")
     speed.add_argument("--no-speed", action="store_true", help="only test latency/connectivity")
+
+    benchmark = subparsers.add_parser("benchmark", help="smart AUTO benchmark across already-running locations")
+    benchmark.add_argument("target", nargs="?", default="all", help="location code or all")
+    benchmark.add_argument("--samples", type=int, default=2, help="latency samples per location (1-10)")
+    benchmark.add_argument("--timeout", type=int, default=20, help="curl timeout per request")
+    benchmark.add_argument("--no-speed", action="store_true", help="skip the download-speed sample")
+    benchmark.add_argument("--json", action="store_true", help="print JSON instead of a table")
+
+    auto = subparsers.add_parser("auto", help="smart AUTO helpers")
+    auto_sub = auto.add_subparsers(dest="auto_command")
+    auto_benchmark = auto_sub.add_parser("benchmark", help="rank live locations and recommend the best one")
+    auto_benchmark.add_argument("target", nargs="?", default="all", help="location code or all")
+    auto_benchmark.add_argument("--samples", type=int, default=2, help="latency samples per location (1-10)")
+    auto_benchmark.add_argument("--timeout", type=int, default=20, help="curl timeout per request")
+    auto_benchmark.add_argument("--no-speed", action="store_true", help="skip the download-speed sample")
+    auto_benchmark.add_argument("--json", action="store_true", help="print JSON instead of a table")
 
     port = subparsers.add_parser("port", help="change the SOCKS and/or HTTP port for one location")
     port.add_argument("target", help="location code, e.g. US")
@@ -2754,6 +3282,8 @@ def build_parser() -> argparse.ArgumentParser:
     update = subparsers.add_parser("update", help="update xPsiphon in place without disrupting running tunnels")
     update.add_argument("--force-psiphon", action="store_true", help="also re-download the Psiphon core binary")
     update.add_argument("--force-configs", action="store_true", help="overwrite existing configs (resets customized ports)")
+    update.add_argument("--check", action="store_true", help="only verify the signed manifest and report whether an update exists")
+    update.add_argument("--allow-downgrade", action="store_true", help="permit installing an older signed release")
 
     uninstall = subparsers.add_parser("uninstall", help="remove xPsiphon from this system")
     uninstall.add_argument("--purge", action="store_true", help="also delete configs and the Psiphon core binary")
@@ -2769,6 +3299,12 @@ def build_parser() -> argparse.ArgumentParser:
     locations.add_argument("--dry-run", action="store_true", help="show what a scan would create without writing")
     locations.add_argument("--if-stale", action="store_true", help="skip the scan if the last success is under 7 days old")
     locations.add_argument("--quiet", action="store_true", help="with refresh: print only problems and summary")
+
+    run_location = subparsers.add_parser("__run-location", help=argparse.SUPPRESS)
+    run_location.add_argument("target", help=argparse.SUPPRESS)
+    cleanup_location = subparsers.add_parser("__cleanup-location", help=argparse.SUPPRESS)
+    cleanup_location.add_argument("target", help=argparse.SUPPRESS)
+
     subparsers.add_parser("version", help="show the xPsiphon version")
     return parser
 
@@ -2848,6 +3384,43 @@ def command_mode(paths: Paths, target: str, mode: str) -> int:
         problem = hard_binary_problem(paths)
         if problem:
             print_warning(problem)
+    return 0
+
+
+def command_beast(paths: Paths, target: str, action: str) -> int:
+    """Enable or disable fork-only AggressiveEstablishment for locations."""
+    action = action.lower()
+    # `xp beast` and `xp beast status` behave alike; the code is optional.
+    if target.lower() in {"status", "on", "off"} and action == "status":
+        target, action = "all", target.lower()
+    locations = resolve_locations(paths, target)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+    if action == "status":
+        rows = []
+        for location in locations:
+            mode, _, beast = location_options(paths, location.code)
+            rows.append([
+                location.code,
+                mode,
+                "on" if beast else "off",
+                "running" if running_pids(paths, location) else "stopped",
+            ])
+        print(table(["Loc", "Mode", "Beast", "State"], rows))
+        return 0
+    if action not in {"on", "off"}:
+        raise SystemExit(f"unknown beast action: {action}")
+    require_root("changing beast mode")
+    if action == "on":
+        problem = hard_binary_problem(paths)
+        if problem:
+            print_warning(problem)
+    for location in locations:
+        update_location_settings(paths, location.code, beast=(action == "on"))
+        print(f"{location.code}: beast {action}")
+        if running_pids(paths, location):
+            print_warning(f"{location.code} is running; restart it to apply beast mode")
     return 0
 
 
@@ -3002,45 +3575,234 @@ def command_version() -> int:
     return 0
 
 
-def command_update(paths: Paths, force_psiphon: bool, force_configs: bool) -> int:
-    """Update xPsiphon in place by re-running the bootstrap installer.
+def version_tuple(text: str) -> tuple[int, ...]:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", text):
+        raise ValueError(f"invalid version: {text!r}")
+    return tuple(int(part) for part in text.split("."))
 
-    This is intentionally non-destructive: the installer keeps existing location
-    configs (so customized ports survive), keeps the Psiphon core binary unless
-    --force-psiphon is given, and never stops running tunnels or changes the
-    autostart state. New location configs are simply added.
-    """
-    require_root("updating xPsiphon")
+
+def release_signing_payload(manifest: dict) -> bytes:
+    body = {key: value for key, value in manifest.items() if key != "signature"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def verify_release_manifest(manifest: dict, public_key: str = RELEASE_PUBLIC_KEY) -> None:
+    """Validate the signed release manifest before trusting any URL or hash."""
+    if not isinstance(manifest, dict):
+        raise ValueError("release manifest is not a JSON object")
+    if manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
+        raise ValueError("unsupported release manifest schema")
+    version = manifest.get("version")
+    if not isinstance(version, str):
+        raise ValueError("release manifest has no version")
+    version_tuple(version)
+    if manifest.get("tag") != f"v{version}":
+        raise ValueError("release manifest tag does not match its version")
+    installer = manifest.get("installer")
+    if not isinstance(installer, dict):
+        raise ValueError("release manifest has no installer entry")
+    url = installer.get("url")
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise ValueError("release manifest installer URL must be HTTPS")
+    if f"/{manifest['tag']}/" not in url and not url.endswith(f"/{manifest['tag']}"):
+        raise ValueError("release manifest installer URL is not pinned to its tag")
+    for key in ("sha256",):
+        digest = installer.get(key)
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"release manifest installer {key} is invalid")
+    manager = manifest.get("manager")
+    if not isinstance(manager, dict):
+        raise ValueError("release manifest has no manager entry")
+    manager_digest = manager.get("sha256")
+    if not isinstance(manager_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", manager_digest):
+        raise ValueError("release manifest manager sha256 is invalid")
+
+    signature = manifest.get("signature")
+    if not isinstance(signature, dict):
+        raise ValueError("release manifest is not signed")
+    if signature.get("algorithm") != "ed25519":
+        raise ValueError("release manifest uses an unsupported signature algorithm")
+    value = signature.get("value")
+    if not isinstance(value, str):
+        raise ValueError("release manifest signature is empty")
+    try:
+        signature_bytes = base64.b64decode(value, validate=True)
+    except ValueError as exc:
+        raise ValueError("release manifest signature is not valid base64") from exc
+
+    if not shutil.which("openssl"):
+        raise ValueError("OpenSSL is required to verify the release signature")
+    with tempfile.TemporaryDirectory(prefix="xpsiphon-verify-") as tmp:
+        key_path = Path(tmp) / "release.pub"
+        data_path = Path(tmp) / "manifest.json"
+        sig_path = Path(tmp) / "manifest.sig"
+        key_path.write_text(public_key, encoding="utf-8")
+        data_path.write_bytes(release_signing_payload(manifest))
+        sig_path.write_bytes(signature_bytes)
+        try:
+            result = subprocess.run(
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-pubin",
+                    "-inkey",
+                    str(key_path),
+                    "-rawin",
+                    "-in",
+                    str(data_path),
+                    "-sigfile",
+                    str(sig_path),
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"OpenSSL signature verification failed: {exc}") from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise ValueError(f"release signature verification failed{': ' + detail if detail else ''}")
+
+
+def fetch_release_manifest(url: str = VERSION_MANIFEST_URL) -> dict:
+    """Download and cryptographically verify version.json."""
     if not shutil.which("curl"):
-        raise SystemExit("curl is required to update. Install curl and retry.")
+        raise SystemExit("curl is required to check for updates")
+    fd, tmp_manifest = tempfile.mkstemp(prefix="xpsiphon-manifest-", suffix=".json")
+    os.close(fd)
+    try:
+        code, out, err = run_text(
+            [
+                "curl",
+                "-fsSL",
+                "--retry",
+                "2",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "25",
+                url,
+                "-o",
+                tmp_manifest,
+            ]
+        )
+        if code != 0:
+            detail = err.strip() or out.strip() or f"curl exit {code}"
+            raise SystemExit(f"failed to download release manifest from {url}: {detail}")
+        path = Path(tmp_manifest)
+        if path.stat().st_size > 256 * 1024:
+            raise SystemExit("release manifest is unexpectedly large; refusing it")
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"release manifest is not valid JSON: {exc}") from exc
+        try:
+            verify_release_manifest(manifest)
+        except ValueError as exc:
+            raise SystemExit(f"release manifest rejected: {exc}") from exc
+        return manifest
+    finally:
+        try:
+            os.unlink(tmp_manifest)
+        except OSError:
+            pass
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def command_update(
+    paths: Paths,
+    force_psiphon: bool,
+    force_configs: bool,
+    check_only: bool = False,
+    allow_downgrade: bool = False,
+) -> int:
+    """Update xPsiphon from a signed release manifest.
+
+    version.json is verified with the embedded Ed25519 public key before any
+    URL, tag, or SHA-256 is trusted. The installer is downloaded from the
+    signed tag, its hash is verified locally, and the installer verifies the
+    manager hash again. Configs, customized ports, and running tunnels survive.
+    """
+    if not check_only:
+        require_root("updating xPsiphon")
     if not shutil.which("bash"):
         raise SystemExit("bash is required to update.")
 
     print(Color.bold(Color.cyan("xPsiphon Update")))
     print(f"Installed version: {VERSION}")
-    print(f"Installer:         {INSTALLER_URL}")
+    print(f"Manifest:          {VERSION_MANIFEST_URL}")
     print("Existing configs, customized ports, and running tunnels are preserved.")
     print()
 
+    manifest = fetch_release_manifest()
+    latest = str(manifest["version"])
+    current_tuple = version_tuple(VERSION)
+    latest_tuple = version_tuple(latest)
+    print(f"Latest release:   {latest} ({manifest['tag']})")
+    if latest_tuple < current_tuple and not allow_downgrade:
+        raise SystemExit(
+            f"release manifest offers {latest}, older than installed {VERSION}. "
+            "Pass --allow-downgrade only if you really intend to roll back."
+        )
+    if latest_tuple == current_tuple:
+        print(Color.green("Already up to date."))
+        return 0
+    if check_only:
+        print(f"Update available: {VERSION} -> {latest}")
+        return 0
+
+    installer = manifest["installer"]
+    installer_url = installer["url"]
+    manager_sha256 = manifest["manager"]["sha256"]
     before = {loc.code for loc in discover_locations(paths)}
 
     fd, tmp_installer = tempfile.mkstemp(prefix="xpsiphon-install-", suffix=".sh")
     os.close(fd)
     try:
         code, out, err = run_text(
-            ["curl", "-fsSL", "--retry", "3", "--connect-timeout", "20", INSTALLER_URL, "-o", tmp_installer]
+            [
+                "curl",
+                "-fsSL",
+                "--retry",
+                "3",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "60",
+                installer_url,
+                "-o",
+                tmp_installer,
+            ]
         )
         if code != 0:
             detail = err.strip() or out.strip() or f"curl exit {code}"
-            raise SystemExit(f"failed to download installer from {INSTALLER_URL}: {detail}")
+            raise SystemExit(f"failed to download installer from {installer_url}: {detail}")
+        actual_hash = sha256_file(Path(tmp_installer))
+        if not hmac.compare_digest(actual_hash, installer["sha256"]):
+            raise SystemExit(
+                "installer SHA-256 mismatch; the download is corrupted or tampered with. "
+                f"expected {installer['sha256']}, got {actual_hash}"
+            )
+        print(f"Verified signed installer: {actual_hash[:16]}...")
 
         installer_args = ["bash", tmp_installer]
         if force_psiphon:
             installer_args.append("--force-psiphon")
         if force_configs:
             installer_args.append("--force-configs")
-
-        result = subprocess.run(installer_args, check=False)
+        env = os.environ.copy()
+        env["XPSIPHON_GITHUB_REF"] = str(manifest["tag"])
+        env["XPSIPHON_MANAGER_SHA256"] = str(manager_sha256)
+        result = subprocess.run(installer_args, check=False, env=env)
         if result.returncode != 0:
             raise SystemExit(f"installer exited with code {result.returncode}")
     finally:
@@ -3121,6 +3883,16 @@ def command_uninstall(paths: Paths, purge: bool, assume_yes: bool) -> int:
         if answer not in {"yes", "y"}:
             print("Aborted.")
             return 1
+
+    if systemd_available():
+        for location in discover_locations(paths):
+            systemctl("disable", "--now", per_location_unit(location.code))
+        if per_location_unit_path(paths).exists():
+            try:
+                per_location_unit_path(paths).unlink()
+                print(f"removed {per_location_unit_path(paths)}")
+            except OSError as exc:
+                print_warning(f"could not remove {per_location_unit_path(paths)}: {exc}")
 
     for location in discover_locations(paths):
         try:
@@ -3262,12 +4034,13 @@ def api_resolve_locations(paths: Paths, target: str) -> tuple[list[Location], st
 
 
 def location_json(paths: Paths, location: Location, cache: dict | None = None) -> dict:
-    mode, autostart = location_settings(paths, location.code)
+    mode, autostart, beast = location_options(paths, location.code)
     cache = cache if cache is not None else load_region_cache(paths)
     return {
         "code": location.code,
         "kind": location_kind(location),
         "mode": mode,
+        "beast": beast,
         "autostart": autostart,
         "available": availability_for(location.code, cache),
         "socks": int(location.socks_port) if location.socks_port.isdigit() else None,
@@ -3307,12 +4080,8 @@ def clear_auth_failures(peer: str) -> None:
 def api_status(paths: Paths) -> dict:
     """Full status as a JSON-friendly dict (no color codes)."""
     locations = discover_locations(paths)
-    all_pids: list[int] = []
-    location_pids: dict[str, list[int]] = {}
-    for location in locations:
-        pids = running_pids(paths, location)
-        location_pids[location.code] = pids
-        all_pids.extend(pids)
+    location_pids = running_pids_map(paths, locations)
+    all_pids = [pid for location in locations for pid in location_pids.get(location.code, [])]
     proc_info = ps_rows(all_pids)
 
     cache = load_region_cache(paths)
@@ -3323,7 +4092,7 @@ def api_status(paths: Paths) -> dict:
     total_mem = 0.0
     for location in locations:
         processes = []
-        location_pids_list = location_pids[location.code]
+        location_pids_list = location_pids.get(location.code, [])
         if location_pids_list:
             running_locations += 1
         for pid in location_pids_list:
@@ -3543,6 +4312,17 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
         elif parts == ["api", "autostart"]:
             enabled, state = autostart_status(paths)
             self.send_json(200, {"ok": True, "enabled": enabled, "state": state, "service": str(paths.service_path)})
+        elif parts == ["api", "beast"]:
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "locations": [
+                        {"code": location.code, "beast": location_beast(paths, location.code)}
+                        for location in discover_locations(paths)
+                    ],
+                },
+            )
         elif parts == ["api", "doctor"]:
             self.endpoint_doctor()
         else:
@@ -3562,6 +4342,8 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
             self.endpoint_refresh()
         elif len(parts) == 3 and parts[0] == "api" and parts[1] == "mode":
             self.endpoint_mode(parts[2])
+        elif len(parts) == 3 and parts[0] == "api" and parts[1] == "beast":
+            self.endpoint_beast(parts[2])
         else:
             self.send_json(404, {"ok": False, "error": f"no such endpoint: POST /{'/'.join(parts)}"})
 
@@ -3581,6 +4363,8 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
                     "GET /api/locations": "list configured locations with availability",
                     "POST /api/locations/refresh?timeout=60&dry_run=0": "scan Psiphon and create new locations (does not start them)",
                     "POST /api/mode/{LOC|all}": "set mode: body {\"mode\": \"normal\" or \"hard\"}",
+                    "GET /api/beast": "show beast mode per location",
+                    "POST /api/beast/{LOC|all}": "set beast mode: body {\"enabled\": true or false}",
                     "GET /api/logs/{LOC}?lines=100": "tail one location log",
                     "GET /api/autostart": "show systemd autostart state",
                     "GET /api/doctor": "run doctor checks",
@@ -3822,6 +4606,41 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def endpoint_beast(self, target: str) -> None:
+        paths = self.require_paths()
+        if not api_running_as_root():
+            self.send_json(
+                403,
+                {"ok": False, "error": f"changing beast mode requires root; run the API service as root: sudo {APP_NAME} api start"},
+            )
+            return
+        body, body_error = self.read_body_json()
+        if body_error:
+            if body_error != "__sent__":
+                self.send_json(400, {"ok": False, "error": body_error})
+            return
+        enabled_value = (body or {}).get("enabled")
+        if not isinstance(enabled_value, bool):
+            self.send_json(400, {"ok": False, "error": "body must contain enabled: true or false"})
+            return
+        locations, error = api_resolve_locations(paths, target)
+        if error:
+            self.send_json(404, {"ok": False, "error": error})
+            return
+        for location in locations:
+            update_location_settings(paths, location.code, beast=enabled_value)
+        warning = hard_binary_problem(paths) if enabled_value else None
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "beast": enabled_value,
+                "codes": [location.code for location in locations],
+                "warning": warning,
+                "restart_required": [location.code for location in locations if running_pids(paths, location)],
+            },
+        )
+
 
 def command_api_serve(paths: Paths, host: str, port: int) -> int:
     """Run the API server in the foreground (Ctrl-C to stop)."""
@@ -3999,6 +4818,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return print_status(paths)
         if args.command == "mode":
             return command_mode(paths, args.target, args.mode)
+        if args.command == "beast":
+            return command_beast(paths, args.target, args.action)
+        if args.command == "unit":
+            return command_unit(paths, args.action, args.target, args.no_start)
+        if args.command == "__run-location":
+            return run_location_foreground(paths, args.target)
+        if args.command == "__cleanup-location":
+            return cleanup_location_runtime(paths, args.target)
         if args.command == "start":
             return command_start(paths, args.target, autostart_only=args.autostart)
         if args.command == "stop":
@@ -4011,6 +4838,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return command_autostart(paths, args.action)
         if args.command in {"test", "speed"}:
             return command_test(paths, args.target, args.url, args.speed_url, max(args.timeout, 1), not args.no_speed)
+        if args.command == "benchmark" or (args.command == "auto" and args.auto_command == "benchmark"):
+            return command_benchmark(
+                paths,
+                args.target,
+                max(args.samples, 1),
+                max(args.timeout, 1),
+                not args.no_speed,
+                args.json,
+            )
         if args.command == "port":
             require_root("changing location ports")
             return command_port(paths, args.target, args.socks, args.http)
@@ -4029,7 +4865,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "config":
             return command_config(paths, args.action, args.dry_run)
         if args.command == "update":
-            return command_update(paths, args.force_psiphon, args.force_configs)
+            return command_update(
+                paths,
+                args.force_psiphon,
+                args.force_configs,
+                check_only=args.check,
+                allow_downgrade=args.allow_downgrade,
+            )
         if args.command == "uninstall":
             return command_uninstall(paths, args.purge, args.yes)
         if args.command == "version":

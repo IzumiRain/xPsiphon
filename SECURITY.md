@@ -6,8 +6,8 @@ Only the latest release receives security fixes.
 
 | Version | Supported |
 | --- | --- |
-| 2.3.x | ✅ |
-| < 2.3.0 | ❌ |
+| 2.4.x | ✅ |
+| < 2.4.0 | ❌ |
 
 ## Reporting a vulnerability
 
@@ -39,7 +39,10 @@ permission to test.
   network-facing surface).
 - `install.sh` — the bootstrap installer and the update path it drives.
 - The generated `systemd` units (`xpsiphon.service`, `xpsiphon-api.service`,
-  `xpsiphon-locations.service`, `xpsiphon-locations.timer`).
+  `xpsiphon-locations.service`, `xpsiphon-locations.timer`, and the
+  `xpsiphon@.service` per-location template).
+- The release manifest `version.json`, `tools/sign_release.py`, and the update
+  verification path in `xpsiphon`.
 - The dynamic location probe in `xpsiphon` and the installer options that
   handle a locally supplied hard-mode core.
 
@@ -81,9 +84,15 @@ real vulnerability:
    from GitHub, and execute them as root. Since 2.2.0 the core is pinned to a
    reviewed upstream commit and its SHA-256 is verified before installation;
    a mismatch deletes the download and aborts. The file is additionally checked
-   to be an x86-64 ELF. The manager's own code is still fetched from the
-   configured Git ref, so operators who want a frozen supply chain should set
-   `XPSIPHON_GITHUB_REF` to a specific tag.
+   to be an x86-64 ELF. Since 2.4.0 the manager itself is not taken from the
+   branch head: `xp update` verifies an Ed25519 signature over `version.json`
+   with the public key embedded in the installed manager, downloads only the
+   installer of the signed tag, checks its SHA-256, and passes the manager's
+   SHA-256 to the installer, which checks it again before installing. A
+   signer mismatch, an unpinned or plain-`http` installer URL, or an older
+   version aborts the update. Trust therefore rests on the release key — kept
+   offline by the maintainer, with only its public half in `keys/` — and not on
+   the GitHub account or the TLS channel alone.
 5. **Runtime directories are defended against local attacks.** The data root
    defaults to `/tmp/psiphon` (world-writable parent), so the manager refuses
    to use a runtime directory that is not owned by the current user or is
@@ -107,8 +116,16 @@ real vulnerability:
    listeners disabled, and records a result only after both egress regions and
    a downloaded signed server list are observed. A failed scan keeps the last
    successful cache. The manager does not parse or persist individual server
-   entries. `state.json`, the availability cache, and hard runtime configs are
-   written atomically with `0600`.
+   entries. `state.json`, the availability cache, and hard/beast runtime
+   configs are written atomically with `0600`.
+9. **Beast mode and per-location units do not add privileges.** Beast mode
+   only changes core config keys (`AggressiveEstablishment` and the worker
+   pool) for a location that already runs the fork core; it consumes more CPU
+   and RAM while connecting, which is why it is opt-in per location. The
+   `xpsiphon@.service` template runs the same manager, with the same root
+   privileges, under the same sandboxing plus `Nice`, `CPUWeight`, `TasksMax`,
+   and memory limits; `xp unit enable` and `xp autostart on` refuse to be
+   enabled together, so a location is never supervised twice.
 
 ## Security testing
 
@@ -135,9 +152,10 @@ These are deliberate, documented tradeoffs rather than oversights:
 
 1. **One-line install (`curl … | bash`)** executes network-fetched code as
    root, protected by TLS only. The installer script itself is not
-   self-checksummed. If you require a frozen supply chain, download the
-   installer at a pinned ref, review it, and run it locally (`--offline` is
-   supported).
+   self-checksummed by that command. `xp update --check` and
+   `xp update` do verify the signed manifest, and a frozen supply chain is
+   possible by downloading the installer of a signed tag, reviewing it, and
+   running it with `XPSIPHON_GITHUB_REF` pinned (or `--offline`).
 2. **The pinned core can lag upstream** — the installer uses a reviewed commit
    and verifies its SHA-256, which protects against silently changed upstream
    files but also means the pin must be updated deliberately. Running with

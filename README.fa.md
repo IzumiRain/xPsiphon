@@ -12,7 +12,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-2.3.0-2ea043?style=flat-square)](CHANGELOG.fa.md)
+[![Version](https://img.shields.io/badge/version-2.4.0-2ea043?style=flat-square)](CHANGELOG.fa.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%2F%20Linux-e95420?style=flat-square)](#%EF%B8%8F-قدم-۱--تهیه-یک-سرور)
 [![Dependencies](https://img.shields.io/badge/python-3.8%2B%20(بدون%20نیاز%20به%20pip)-ffd343?style=flat-square)](#)
@@ -123,7 +123,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/inst
 </div>
 
 ```bash
-xp version      # باید چاپ کند: xPsiphon 2.3.0
+xp version      # باید چاپ کند: xPsiphon 2.4.0
 xp doctor       # باید خطوط سبز رنگ OK را نمایش دهد
 ```
 
@@ -237,6 +237,8 @@ xp
 | `xp locations auto status` | وضعیت تایمر بررسی لوکیشن‌ها |
 | `sudo xp mode US hard` | استفاده از حالت hard برای یک لوکیشن (نیازمند ری‌استارت) |
 | `sudo xp mode all normal` | بازگرداندن همه لوکیشن‌ها به حالت normal |
+| `sudo xp beast US on` / `off` | فعال/غیرفعال کردن حالت beast (فقط هسته فورک) |
+| `xp beast status` | نمایش حالت beast همه لوکیشن‌ها |
 | `sudo xp start AUTO` | روشن کردن لوکیشن خودکار (Auto) |
 | `sudo xp start US` | روشن کردن یک لوکیشن کشوری خاص |
 | `sudo xp start all` | روشن کردن هم‌زمان تمامی لوکیشن‌ها |
@@ -254,14 +256,18 @@ xp
 | `xp test` | تست پینگ و سرعت تمام لوکیشن‌های در حال اجرا |
 | `xp test AUTO` | تست یک لوکیشن خاص |
 | `xp speed US` | دستور معادل برای `xp test US` |
+| `sudo xp benchmark` | رتبه‌بندی تونل‌هایی که همین حالا در حال اجرا هستند |
 | `xp doctor` | بررسی پیش‌نیازها و سلامت کلی نصب |
 | `sudo xp autostart on` / `off` | فعال / غیرفعال کردن اجرای خودکار هنگام بوت سیستم |
 | `xp autostart status` | مشاهده وضعیت اجرای خودکار هنگام بوت |
+| `sudo xp unit enable US` | اجرای یک لوکیشن زیر واحد systemd مستقل خودش |
+| `xp unit list` | نمایش وضعیت واحدهای مستقل |
 | `sudo xp api start` | نصب و راه‌اندازی سرویس سیستمی HTTP API |
 | `xp api status` | نمایش وضعیت API، آدرس شبکه و دستور تست نمونه |
 | `xp api serve` | اجرای API در پیش‌زمینه (بدون systemd) |
 | `sudo xp api stop` | متوقف‌سازی و حذف سرویس API |
 | `sudo xp update` | به‌روزرسانی درجا (بدون تغییر کانفیگ‌ها و بدون قطعی تونل‌ها) |
+| `xp update --check` | بررسی مانیفست امضاشده بدون نصب چیزی |
 | `sudo xp uninstall` | حذف xPsiphon (حفظ فایل‌های کانفیگ و باینری هسته) |
 | `sudo xp uninstall --purge` | حذف **کامل همه فایل‌ها**، شامل هر دو هسته |
 | `xp version` | نمایش نسخه فعلی نصب‌شده |
@@ -388,7 +394,24 @@ bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/inst
 
 پارامتر `--hard-core-sha256` اختیاری اما بسیار توصیه‌شده است. بدون نصب هسته hard، حالت normal کار می‌کند و فقط لوکیشن‌های hard قابل اجرا نیستند.
 
+### حالت Beast (برقراری تهاجمی)
+
+حالت beast یک کلید جداگانه برای هر لوکیشن است که روی حالت normal **یا** hard سوار می‌شود. این حالت از گزینه `AggressiveEstablishment` فورک استفاده می‌کند: به‌جای امتحان تک‌تک پروتکل‌ها، برای هر پروتکل یک کاندید را هم‌زمان شماره‌گیری می‌کند تا تونل روی شبکه‌های سخت‌گیر سریع‌تر بالا بیاید. فقط با هسته فورک کار می‌کند و هنگام اتصال کمی CPU و RAM بیشتر مصرف می‌کند:
+
 </div>
+
+```bash
+sudo xp beast US on
+sudo xp beast US off
+xp beast status            # ماتریس وضعیت همه لوکیشن‌ها
+```
+
+<div dir="rtl">
+
+ترکیب `hard + beast` هم CDN fronting را نگه می‌دارد و هم برقراری تهاجمی را اضافه می‌کند؛ ترکیب `normal + beast` از همه پروتکل‌ها به‌صورت تهاجمی استفاده می‌کند. کانفیگ اصلی باز هم تغییر نمی‌کند، سقف heap پردازه beast کمی بیشتر است و تعداد تردهایش به چهار محدود می‌شود. برای اعمال تغییر، لوکیشن در حال اجرا را ری‌استارت کنید.
+
+</div>
+
 
 ## 🔧 تغییر پورت یک لوکیشن
 
@@ -516,6 +539,21 @@ xp test AUTO --speed-url https://speed.cloudflare.com/__down?bytes=1048576
 <div dir="rtl">
 
 > ℹ️ توجه داشته باشید مقدار «پینگ» گزارش‌شده در اینجا، مدت‌زمان تأخیر یک درخواست HTTPS **از داخل پروکسی تونل‌شده** است، نه پینگ سنتی ICMP.
+### بنچمارک هوشمند AUTO
+
+دستور `benchmark` فقط میان تونل‌هایی که **همین حالا در حال اجرا هستند** رتبه‌بندی می‌کند و می‌گوید کدام‌یک در این لحظه بهترین است. برای پر کردن جدول، هیچ هسته‌ای را روشن نمی‌کند:
+
+</div>
+
+```bash
+sudo xp benchmark                # همه لوکیشن‌های در حال اجرا
+sudo xp benchmark US DE --samples 3
+xp auto benchmark --json         # همان دستور با خروجی JSON
+```
+
+<div dir="rtl">
+
+هر لوکیشن `--samples` بار (۱ تا ۱۰، پیش‌فرض ۲) نمونه‌گیری می‌شود. امتیاز از میانه تأخیر (`1000 / (1 + median_ms / 100)`) به‌همراه امتیاز کوچکی برای سرعت دانلود ساخته می‌شود و لوکیشنی برنده است که همه نمونه‌هایش موفق بوده‌اند؛ بنابراین یک پاسخ سریع تصادفی نمی‌تواند صدر جدول را بگیرد. نتیجه فقط یک پیشنهاد است و هیچ کانفیگ، پورت یا قاعده فایروالی به‌صورت خودکار تغییر نمی‌کند.
 
 ## 🔁 اجرای خودکار هنگام بوت (Autostart)
 
@@ -544,6 +582,36 @@ xp locations auto status
 <div dir="rtl">
 
 واحد بوت دستور `start --autostart all` را اجرا می‌کند و هیچ‌وقت لوکیشنی که ستون `Auto` آن `off` است اجرا نمی‌شود. خاموش کردن یک لوکیشن، وضعیت Active آن را تغییر نمی‌دهد.
+### واحدهای systemd مستقل برای هر لوکیشن
+
+سرویس سراسری یک پروسه مدیر (manager) است. اگر ترجیح می‌دهید systemd روی هر تونل جداگانه نظارت کند — سیاست ری‌استارت مستقل، لاگ‌ها زیر `journalctl` و سقف حافظه/CPU برای هر لوکیشن — قالب `xpsiphon@.service` را نصب کنید:
+
+</div>
+
+```bash
+sudo xp unit install            # نوشتن /etc/systemd/system/xpsiphon@.service
+sudo xp unit enable US          # فعال‌سازی برای بوت و اجرای فوری
+sudo xp unit enable GB --no-start
+xp unit list                    # وضعیت بوت/سرویس هر لوکیشن
+sudo xp unit restart US
+sudo xp unit disable all        # بازگشت به کنترل دستی
+sudo xp unit remove             # حذف قالب
+```
+
+<div dir="rtl">
+
+هر نمونه دستور `xpsiphon __run-location <LOC>` را در پیش‌زمینه اجرا می‌کند تا systemd مالک پروسه باشد و پس از کرش آن را دوباره راه‌اندازی کند (`Restart=on-failure`، پنج تلاش در هر پنج دقیقه). مقادیر پیش‌فرض `Nice=10`، `CPUWeight=50`، `TasksMax=256`، `MemoryHigh=160M` و `MemoryMax=256M` است و پیش از نصب قابل تغییرند:
+
+</div>
+
+```bash
+sudo XPSIPHON_UNIT_MEMORY_MAX=512M XPSIPHON_UNIT_MEMORY_HIGH=320M xp unit install
+sudo XPSIPHON_UNIT_CPU_QUOTA=50% xp unit install
+```
+
+<div dir="rtl">
+
+این دو سازوکار هرگز یک لوکیشن را دوبار اجرا نمی‌کنند: `xp unit enable` تا زمانی که autostart سراسری روشن است خطا می‌دهد و `xp autostart on` هم تا زمانی که حتی یک واحد مستقل فعال باشد اجرا نمی‌شود.
 
 ## 🔌 HTTP API
 
@@ -711,7 +779,22 @@ sudo xp update --force-configs    # بازنویسی کامل کانفیگ‌ه�
 
 همچنین می‌توانید از درون پنل تعاملی (کلید `u) Update xPsiphon`) یا با اجرای مجدد اسکریپت نصب یک‌خطی، به‌روزرسانی را انجام دهید — رفتار همه آن‌ها کاملاً یکسان و ایمن است.
 
-> 📝 دستور `xp update` فایل‌ها را از شاخه `main` گیت‌هاب دریافت می‌کند. برای اطلاع از تغییرات نسخه‌ها به [CHANGELOG](CHANGELOG.fa.md) مراجعه فرمایید.
+### مانیفست امضاشده انتشار (Signed release manifest)
+
+دستور `xp update` دیگر به سر شاخه اعتماد نمی‌کند. ابتدا فایل `version.json` را دانلود می‌کند، **امضای Ed25519** آن را با کلید عمومی جای‌گرفته در مدیر بررسی می‌کند، سپس نصب‌کننده همان تگ امضاشده را دریافت کرده و SHA-256 آن را قبل از اجرا کنترل می‌کند. نصب‌کننده هم به‌نوبه خود SHA-256 مدیر را بررسی می‌کند. بنابراین یک میرور دستکاری‌شده، اکانت هک‌شده گیت‌هاب یا دانلود خراب نمی‌تواند کدی را نصب کند و مانیفستی که نسخه **قدیمی‌تری** پیشنهاد دهد به‌جز با `--allow-downgrade` رد می‌شود.
+
+</div>
+
+```bash
+xp update --check            # فقط بررسی مانیفست و اعلام وجود نسخه جدید
+sudo xp update              # بررسی، سپس نصب نسخه امضاشده
+```
+
+<div dir="rtl">
+
+بررسی امضا به `openssl` نیاز دارد؛ اگر نصب نباشد `xp update` به‌جای نادیده گرفتن بررسی، از نصب خودداری می‌کند. نگه‌دارنده برای هر انتشار مانیفست را با `tools/sign_release.py` دوباره امضا می‌کند و تنها کلید عمومی (`keys/release-public.pem`) منتشر می‌شود.
+
+> 📝 دستور `xp update` فایل امضاشده `version.json` را از شاخه `main` گیت‌هاب می‌خواند که همیشه به آخرین تگ پایدار اشاره می‌کند. برای اطلاع از تغییرات نسخه‌ها به [CHANGELOG](CHANGELOG.fa.md) مراجعه فرمایید.
 
 ## 🗑️ حذف نصب
 

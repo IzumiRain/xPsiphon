@@ -8,7 +8,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-2.3.0-2ea043?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.4.0-2ea043?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%2F%20Linux-e95420?style=flat-square)](#-step-1--get-a-server)
 [![Dependencies](https://img.shields.io/badge/python-3.8%2B%20(no%20pip%20deps)-ffd343?style=flat-square)](#)
@@ -121,7 +121,7 @@ That's it. The installer does everything for you:
 When it finishes, check that it worked:
 
 ```bash
-xp version      # should print: xPsiphon 2.3.0
+xp version      # should print: xPsiphon 2.4.0
 xp doctor       # should show green OK lines
 ```
 
@@ -212,6 +212,8 @@ You'll get a panel where you can, with a single keypress:
 | `xp locations auto status` | Show the availability timer |
 | `sudo xp mode US hard` | Use hard mode for one location (restart to apply) |
 | `sudo xp mode all normal` | Return every location to normal mode |
+| `sudo xp beast US on` / `off` | Toggle fork-only beast mode for one location |
+| `xp beast status` | Show beast mode for every location |
 | `sudo xp start AUTO` | Start the automatic location |
 | `sudo xp start US` | Start one country |
 | `sudo xp start all` | Start every location |
@@ -229,14 +231,18 @@ You'll get a panel where you can, with a single keypress:
 | `xp test` | Test all running locations |
 | `xp test AUTO` | Test one location |
 | `xp speed US` | Alias for `xp test US` |
+| `sudo xp benchmark` | Rank the tunnels that are already running |
 | `xp doctor` | Check prerequisites and install health |
 | `sudo xp autostart on` / `off` | Enable / disable start-on-boot |
 | `xp autostart status` | Show autostart status |
+| `sudo xp unit enable US` | Run one location under its own systemd unit |
+| `xp unit list` | Show per-location unit state |
 | `sudo xp api start` | Install and start the HTTP API service |
 | `xp api status` | Show API state, URL, and a test command |
 | `xp api serve` | Run the API in the foreground (no systemd) |
 | `sudo xp api stop` | Stop and remove the API service |
 | `sudo xp update` | Update in place (keeps configs & running tunnels) |
+| `xp update --check` | Verify the signed release manifest, install nothing |
 | `sudo xp uninstall` | Remove xPsiphon (keeps configs & binary) |
 | `sudo xp uninstall --purge` | Remove **everything**, including both cores |
 | `xp version` | Show the installed version |
@@ -370,6 +376,26 @@ bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/inst
 `--hard-core-sha256` is optional but strongly recommended. Without the flag,
 normal mode still works and only hard-mode locations are unavailable.
 
+### Beast mode (aggressive establishment)
+
+Beast mode is a per-location toggle on top of normal **or** hard mode. It uses
+the fork's `AggressiveEstablishment` option, which dials one candidate per
+protocol at the same time instead of trying them one by one, so a tunnel comes
+up faster on aggressive networks. It is fork-only and costs more CPU and RAM
+while connecting:
+
+```bash
+sudo xp beast US on
+sudo xp beast US off
+xp beast status            # show the matrix for every location
+```
+
+`hard + beast` keeps CDN fronting and adds aggressive establishment;
+`normal + beast` uses every protocol aggressively. The base config is again
+never modified. Beast processes get a slightly larger Go heap limit and are
+capped at four scheduler threads, and a running location must be restarted to
+apply the change.
+
 ## 🔧 Change a location's port
 
 Each location's ports live in its own config file. If a default port is already
@@ -475,6 +501,24 @@ xp test AUTO --speed-url https://speed.cloudflare.com/__down?bytes=1048576
 > ℹ️ The "ping" value is HTTPS request latency **through the proxy**, not ICMP
 > ping.
 
+### Smart AUTO benchmark
+
+`benchmark` ranks the tunnels that are **already running** and tells you which
+one is best right now. It only looks at live processes: it never starts a core
+just to fill a table.
+
+```bash
+sudo xp benchmark                # every running location
+sudo xp benchmark US DE --samples 3
+xp auto benchmark --json         # same command, machine-readable
+```
+
+Each location is sampled `--samples` times (1–10, default 2). The score is the
+median latency (`1000 / (1 + median_ms / 100)`) plus a small download-speed
+bonus, and a location only wins when every sample succeeded, so a lucky single
+fast answer cannot take first place. The result is a recommendation only: no
+config, port, or firewall rule is changed for you.
+
 ## 🔁 Start on boot (autostart)
 
 The boot service starts every location marked **active** (`Auto on`). All seed
@@ -497,6 +541,37 @@ xp locations auto status
 
 The boot unit runs `start --autostart all`; it never starts a location whose
 `Auto` column is `off`. Stopping a location does not change its active state.
+
+### Independent per-location units (systemd)
+
+The global service is one manager process. If you prefer systemd to supervise
+each tunnel on its own — separate restart policy, logs under `journalctl`, and
+per-location memory/CPU caps — install the `xpsiphon@.service` template:
+
+```bash
+sudo xp unit install            # write /etc/systemd/system/xpsiphon@.service
+sudo xp unit enable US          # enable for boot and start now
+sudo xp unit enable GB --no-start
+xp unit list                    # per-location boot/service state
+sudo xp unit restart US
+sudo xp unit disable all        # back to manual control
+sudo xp unit remove             # delete the template
+```
+
+Each instance runs `xpsiphon __run-location <LOC>` in the foreground, so
+systemd owns the core process and can restart it after a crash
+(`Restart=on-failure`, five attempts per five minutes). Defaults are
+`Nice=10`, `CPUWeight=50`, `TasksMax=256`, `MemoryHigh=160M`, `MemoryMax=256M`,
+all overridable before installing:
+
+```bash
+sudo XPSIPHON_UNIT_MEMORY_MAX=512M XPSIPHON_UNIT_MEMORY_HIGH=320M xp unit install
+sudo XPSIPHON_UNIT_CPU_QUOTA=50% xp unit install
+```
+
+The two mechanisms never run the same location twice: `xp unit enable` refuses
+while the global autostart is on, and `xp autostart on` refuses while any
+per-location unit is enabled.
 
 ## 🔌 HTTP API
 
@@ -600,6 +675,11 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"mode":"hard"}' \
   "$BASE/api/mode/US"
 
+# turn beast mode on for US
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"enabled":true}' \
+  "$BASE/api/beast/US"
+
 # last 50 log lines for AUTO
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/logs/AUTO?lines=50"
 ```
@@ -650,7 +730,28 @@ sudo xp update --force-configs    # overwrite configs (RESETS custom ports)
 You can also update from the panel (`u) Update xPsiphon`) or by re-running the
 one-line installer — it behaves the same safe way.
 
-> 📝 `xp update` pulls from GitHub `main`. See the
+### Signed release manifest
+
+`xp update` does not trust the branch head. It downloads `version.json`, verifies
+its **Ed25519 signature** against the public key embedded in the manager, then
+downloads the installer of that exact release tag and checks its SHA-256 before
+running it. The installer verifies the manager's SHA-256 in turn. A tampered
+mirror, a hijacked GitHub account, or a corrupted download therefore cannot
+install code, and a manifest that offers an **older** version is refused unless
+you pass `--allow-downgrade`.
+
+```bash
+xp update --check            # verify the manifest and report newer versions only
+sudo xp update              # verify, then install the signed release
+```
+
+Verification needs `openssl`; without it `xp update` refuses to install rather
+than skipping the check. Maintainers re-sign the manifest for every release with
+`tools/sign_release.py`; only the public key (`keys/release-public.pem`) is
+published.
+
+> 📝 `xp update` follows the signed `version.json` published on `main`, which
+> always points at the latest stable tag. See the
 > [CHANGELOG](CHANGELOG.md) for what changed between versions.
 
 ## 🗑️ Uninstall
@@ -957,8 +1058,9 @@ sudo xp restart all
 - `AUTO` location on SOCKS `1080` / HTTP `8080`
 - **28** seed country locations on unique ports, all kept during upgrades
 - **Dynamic location discovery** from the core's signed lists, with `available` / `unavailable` reporting
-- Per-location **normal** or **CDN-fronted hard** mode
+- Per-location **normal** or **CDN-fronted hard** mode, plus fork-only **beast** (aggressive establishment)
 - Optional daily availability refresh timer
+- Bounded Go runtime per tunnel (`GOMAXPROCS`, soft `GOMEMLIMIT`) so many locations stay cheap
 - Customizable per-location SOCKS/HTTP ports (CLI or panel)
 - Start / stop / restart one location or all locations
 - Full status view with server usage and per-process Psiphon CPU/RAM
@@ -968,11 +1070,13 @@ sudo xp restart all
 - Separate log file per location
 - Firewall / open-port checker for UFW and firewalld
 - Per-location ping and download speed tests through SOCKS
+- **Smart AUTO benchmark** that ranks the tunnels already running
+- **Signed release manifest** (`version.json`, Ed25519) verified before every update
 - Safe, non-disruptive in-place updates
 - In-place config-base upgrades that preserve ports (`xp config upgrade`)
 - Pinned Psiphon core download, verified with SHA-256
 - Clean uninstall (with optional purge)
-- Optional `systemd` autostart
+- Optional `systemd` autostart, either one global service or **independent per-location units**
 - **JSON HTTP API** with token auth, for programmatic control
 - **No Python package dependencies**
 - Standard-library unit tests (`python3 -m unittest discover -s tests`)

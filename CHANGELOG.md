@@ -6,7 +6,59 @@ All notable changes to **xPsiphon** are documented in this file.
 
 ---
 
-## [2.3.0] — Unreleased
+## [2.4.0] — Unreleased
+
+This release adds the fork-only **beast** mode, **independent per-location
+systemd units**, a **smart AUTO benchmark**, and a **signed release manifest**
+so `xp update` installs only code signed by the project key. Tunnel processes
+now run with a bounded Go runtime, and process discovery is batched.
+
+### Added
+
+- **Beast mode (`AggressiveEstablishment`)** — `sudo xp beast US on|off`,
+  `xp beast status`, and `POST /api/beast/{LOC|all}` toggle the fork's
+  aggressive establishment on top of normal or hard mode. Each server entry
+  gets one candidate per protocol instead of being dialed serially. The base
+  config is never modified; hard + beast runtime configs are combined in one
+  file under `/run/xpsiphon/`.
+- **Independent per-location systemd units** — `sudo xp unit install` writes an
+  `xpsiphon@.service` template; `xp unit enable|disable|start|stop|restart|
+  status|list|remove` manage instances. Each instance runs
+  `xpsiphon __run-location <LOC>` in the foreground so systemd owns the PID,
+  restarts crashes (`Restart=on-failure`), and applies per-unit limits:
+  `Nice=10`, `CPUWeight=50`, `TasksMax=256`, `MemoryHigh=160M`,
+  `MemoryMax=256M`, and optional `CPUQuota` (all overridable via `XPSIPHON_UNIT_*`).
+- **Smart AUTO benchmark** — `sudo xp benchmark` (alias `xp auto benchmark`)
+  samples only already-running tunnels several times and ranks them by median
+  latency plus a small speed bonus, with `--json` output. It never starts a
+  core and never changes config, ports, or firewall rules.
+- **Signed `version.json` updater** — `xp update` downloads the manifest,
+  verifies its Ed25519 signature with the embedded public key
+  (`keys/release-public.pem`), installs only the installer of that exact tag
+  after checking its SHA-256, and refuses older versions without
+  `--allow-downgrade`. `xp update --check` verifies without installing.
+- **`tools/sign_release.py`** — maintenance tool that hashes `install.sh` and
+  the manager and signs the manifest with a private key kept outside the repo.
+- **`xp doctor`** now requires the fork core for beast locations too.
+
+### Changed
+
+- Every tunnel process gets `GOMAXPROCS=min(4, CPUs)` and a soft `GOMEMLIMIT`
+  (`128MiB`, or `192MiB` in beast mode); overrides: `XPSIPHON_GOMAXPROCS`,
+  `XPSIPHON_GOMEMLIMIT`, `XPSIPHON_GOGC`. Units forward these values.
+- `xp status` and `/api/status` read `/proc` once for all locations instead of
+  once per location, and `state.json` is parsed once per location.
+- The installer verifies the manager's SHA-256 when
+  `XPSIPHON_MANAGER_SHA256` is set, so a signed update is checked end to end.
+- `xp unit enable` and `xp autostart on` refuse to run while the other
+  mechanism is enabled, so a location is never started twice.
+
+### Security
+
+- Release trust now comes from the Ed25519 signature rather than the branch
+  head: a hijacked account or mirror cannot install different code.
+
+## [2.3.0] — 2026-12-20
 
 This release makes the location list **dynamic** without removing any seed
 config, reports per-location availability after a scan, and adds an opt-in

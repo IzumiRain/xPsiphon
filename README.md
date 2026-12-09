@@ -8,7 +8,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-2.2.0-2ea043?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.3.0-2ea043?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%2F%20Linux-e95420?style=flat-square)](#-step-1--get-a-server)
 [![Dependencies](https://img.shields.io/badge/python-3.8%2B%20(no%20pip%20deps)-ffd343?style=flat-square)](#)
@@ -41,6 +41,7 @@ can install it. Every step below is written for a first-timer.
 - [The menu (interactive panel)](#%EF%B8%8F-the-menu-interactive-panel)
 - [Command cheat-sheet](#%EF%B8%8F-command-cheat-sheet)
 - [Locations & ports](#-locations--ports)
+- [Dynamic locations, availability & modes](#-dynamic-locations-availability--modes)
 - [Change a location's port](#-change-a-locations-port)
 - [Config base & upgrades](#-config-base--upgrades)
 - [Logs](#-logs)
@@ -115,11 +116,12 @@ That's it. The installer does everything for you:
 - ✅ installs the `xpsiphon` command **and** the short `xp` alias
 - ✅ creates all the location configs (`AUTO` + 28 countries)
 - ✅ sets up the log, data, and run folders
+- ✅ can install an optional hard-mode core you provide locally (never downloaded automatically)
 
 When it finishes, check that it worked:
 
 ```bash
-xp version      # should print: xPsiphon 2.2.0
+xp version      # should print: xPsiphon 2.3.0
 xp doctor       # should show green OK lines
 ```
 
@@ -179,8 +181,10 @@ xp
 
 You'll get a panel where you can, with a single keypress:
 
-- 📊 see full status
+- 📊 see full status, mode, and availability
 - ▶️ start `AUTO`, or start / stop / restart a chosen location
+- 🔎 refresh the location list and see `available` / `unavailable`
+- 🛡️ switch a location between normal and hard mode
 - ⏯️ start all / stop all
 - 📜 tail a location's logs
 - 🔁 toggle autostart
@@ -201,7 +205,13 @@ You'll get a panel where you can, with a single keypress:
 | --- | --- |
 | `xp` | Open the interactive menu |
 | `xp status` | Show server status and every Psiphon instance |
-| `xp locations` | List locations, ports, and config paths |
+| `xp locations` | List locations, mode, availability, ports, and configs |
+| `sudo xp locations refresh` | Discover locations from Psiphon's signed lists |
+| `sudo xp locations refresh --dry-run` | Preview a discovery scan without writing |
+| `sudo xp locations auto on` / `off` | Enable / disable the daily availability timer |
+| `xp locations auto status` | Show the availability timer |
+| `sudo xp mode US hard` | Use hard mode for one location (restart to apply) |
+| `sudo xp mode all normal` | Return every location to normal mode |
 | `sudo xp start AUTO` | Start the automatic location |
 | `sudo xp start US` | Start one country |
 | `sudo xp start all` | Start every location |
@@ -228,7 +238,7 @@ You'll get a panel where you can, with a single keypress:
 | `sudo xp api stop` | Stop and remove the API service |
 | `sudo xp update` | Update in place (keeps configs & running tunnels) |
 | `sudo xp uninstall` | Remove xPsiphon (keeps configs & binary) |
-| `sudo xp uninstall --purge` | Remove **everything** |
+| `sudo xp uninstall --purge` | Remove **everything**, including both cores |
 | `xp version` | Show the installed version |
 
 > 🔐 Actions that start/stop things or change the system need `sudo`. Read-only
@@ -262,18 +272,103 @@ IN SOCKS 1093 / HTTP 8093     RS SOCKS 1107 / HTTP 8107
 IT SOCKS 1094 / HTTP 8094     SG SOCKS 1108 / HTTP 8108
 ```
 
-The country list (**28 egress regions**) was verified against the **live Psiphon
-client** — the `AvailableEgressRegions` set reported by `psiphon-tunnel-core` on
-the same propagation channel these configs use.
-
-> 🧩 **Legacy regions:** `BG` (Bulgaria) and `EE` (Estonia) are kept for backward
-> compatibility but were **not** in the current live region set. They're harmless
-> if unused — a fixed region with no available server just won't connect. To
-> remove them, delete `/etc/psiphon/configs/psiphon.BG.config` and
-> `/etc/psiphon/configs/psiphon.EE.config`.
+All 28 country configs plus `AUTO` are installed on purpose, including legacy
+regions. A location scan reports the current set from the core; `BG` and `EE`
+may show `unavailable` while their servers are absent. That does not remove
+their configs. New regions discovered by a scan are added alongside them.
 
 > 🔒 **Ports are stable across updates.** New locations always take the next free
 > port instead of renumbering existing ones, so your firewall rules keep working.
+
+## 🔎 Dynamic locations, availability & modes
+
+The 29 seed configs (`AUTO` + 28 countries) are always installed, but Psiphon's
+region list can change. Since 2.3.0 xPsiphon can ask the core for the current
+list and add genuinely new locations without a public API or a hard-coded
+country table:
+
+```bash
+sudo xp locations refresh              # scan and add new locations
+sudo xp locations refresh --dry-run    # show what would be added
+sudo xp locations refresh --if-stale   # skip if the last success is < 7 days old
+xp locations                           # list with availability
+```
+
+The scan starts a short-lived core with a **fresh temporary data root** and the
+local SOCKS/HTTP listeners disabled, so it cannot disturb a running tunnel. A
+scan is accepted only when the core reports egress regions **and** a downloaded
+remote server list. If it fails or is incomplete, the previous availability
+cache is kept unchanged. The manager does not parse or trust individual server
+entries; it reads the core's own notices.
+
+Each existing config gets one of these availability values:
+
+| Value | Meaning |
+| --- | --- |
+| `available` | The last completed scan advertised this region (or any region for `AUTO`). |
+| `unavailable` | The last completed scan did **not** advertise it. |
+| `unknown` | No completed scan yet. Run `sudo xp locations refresh`. |
+
+> Availability means "the signed server list advertises this egress region".
+> It is not a live reachability test. Use `xp test CODE` after starting a
+> location to prove that traffic actually flows.
+
+Newly discovered locations are written with **autostart off** and are never
+started automatically. Existing ports are never renumbered: a new location gets
+the lowest free SOCKS/HTTP pair (SOCKS starts at `1081`, HTTP is SOCKS + 7000).
+Start a new location when you want it, which marks it active:
+
+```bash
+sudo xp start DE
+```
+
+See [docs/dynamic-locations.md](docs/dynamic-locations.md) for the probe rules,
+cache format, API, and troubleshooting.
+
+### Refresh timer
+
+```bash
+sudo xp locations auto on      # daily scan + 6h random delay, persistent
+xp locations auto status
+sudo xp locations auto off
+```
+
+The timer runs `locations refresh --if-stale --quiet`, so it does at most one
+successful scan per 7 days. The installer's `--enable-autostart` flag enables
+both the boot service and this timer; `sudo xp autostart on` only manages the
+boot service, so enable the timer separately if you want it.
+
+### Normal and hard mode
+
+Every location defaults to **normal** mode, using the official Psiphon core.
+Hard mode is opt-in and per location:
+
+```bash
+sudo xp mode US hard
+sudo xp mode US normal
+sudo xp mode all normal
+```
+
+Hard mode restricts the tunnel to the fork's CDN-fronted OSSH protocols
+(`FRONTED-MEEK-CDN-OSSH`, `FRONTED-MEEK-CDN-HTTP-OSSH`, and
+`FRONTED-MEEK-CDN-QUIC-OSSH`) and adds static Fastly/Akamai fronting routes.
+The base config is never modified; a private runtime config is written under
+`/run/xpsiphon/` for each hard-mode process. A running location must be
+restarted to apply a mode change. See [docs/hard-mode.md](docs/hard-mode.md)
+for the exact requirements and limits.
+
+The hard core is a **third-party GPLv3 fork**, not the official Psiphon build,
+and it is not downloaded by xPsiphon. Install it locally with the bootstrap
+installer (the path must be readable by root):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/install.sh) \
+  --hard-core /root/psiphon-tunnel-core-hard \
+  --hard-core-sha256 <sha256-of-the-binary>
+```
+
+`--hard-core-sha256` is optional but strongly recommended. Without the flag,
+normal mode still works and only hard-mode locations are unavailable.
 
 ## 🔧 Change a location's port
 
@@ -382,14 +477,26 @@ xp test AUTO --speed-url https://speed.cloudflare.com/__down?bytes=1048576
 
 ## 🔁 Start on boot (autostart)
 
-xPsiphon starts every configured location automatically when the server reboots:
+The boot service starts every location marked **active** (`Auto on`). All seed
+locations start active; newly discovered locations start inactive, so a scan
+cannot cause a surprise boot load. Manually starting a location marks it active.
 
 ```bash
-sudo xp autostart on       # enable
-sudo xp autostart off      # disable
-xp autostart status        # check
+sudo xp autostart on       # enable the boot service
+sudo xp autostart off      # disable it
+xp autostart status        # check it
 systemctl status xpsiphon.service
 ```
+
+For daily availability updates, enable the separate timer:
+
+```bash
+sudo xp locations auto on
+xp locations auto status
+```
+
+The boot unit runs `start --autostart all`; it never starts a location whose
+`Auto` column is `off`. Stopping a location does not change its active state.
 
 ## 🔌 HTTP API
 
@@ -443,8 +550,8 @@ disk) — the environment value always wins.
 | --- | --- | --- |
 | `GET` | `/` | List every endpoint |
 | `GET` | `/api/version` | Version and update source |
-| `GET` | `/api/status` | Full server + per-location status |
-| `GET` | `/api/locations` | Configured locations, ports, config paths |
+| `GET` | `/api/status` | Full server + per-location status, including `location_scan` |
+| `GET` | `/api/locations` | Locations with mode, active state, availability, ports, config paths |
 | `GET` | `/api/logs/{LOC}?lines=100` | Tail one location's log (`lines` max 2000) |
 | `GET` | `/api/autostart` | autostart state |
 | `GET` | `/api/doctor` | Run the doctor checks |
@@ -454,14 +561,19 @@ disk) — the environment value always wins.
 | `POST` | `/api/test/{LOC\|all}?timeout=20&no_speed=1` | Latency / speed test through SOCKS |
 | `POST` | `/api/autostart/{on\|off\|toggle}` | Change autostart |
 | `POST` | `/api/port/{LOC}` | Change ports: `{"socks": 1201, "http": 8201}` |
+| `POST` | `/api/locations/refresh?timeout=60&dry_run=0` | Scan and create new inactive locations; `409` if a scan is running |
+| `POST` | `/api/mode/{LOC\|all}` | Set mode: `{"mode": "normal"}` or `{"mode": "hard"}` |
 
 `/api/status` includes a `tunnel` object per location with `connected`,
-`region`, `protocol`, and `error`, read from the running engine's notices.
+`region`, `protocol`, and `error`, read from the running engine's notices. The
+top-level `location_scan` object reports the cache age, regions, last success,
+and last error. `/api/locations` also returns each location's `mode`,
+`autostart`, and `available` fields.
 
 `{LOC}` is a location code (`AUTO`, `US`, `DE`, …). Endpoints that change the
-system (`start`, `stop`, `restart`, `autostart`, `port`) need the service to run
-as root and return `403` otherwise — when you install it with `sudo xp api
-start` that is already the case.
+system (`start`, `stop`, `restart`, `autostart`, `port`, `locations/refresh`,
+`mode`) need the service to run as root and return `403` otherwise. When you
+install it with `sudo xp api start`, that is already the case.
 
 ### Example
 
@@ -479,6 +591,14 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/start/all"
 curl -s -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"socks":1201,"http":8201}' \
   "$BASE/api/port/US"
+
+# scan for locations and show availability
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/locations/refresh?timeout=60"
+
+# switch US to hard mode (restart it to apply)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"mode":"hard"}' \
+  "$BASE/api/mode/US"
 
 # last 50 log lines for AUTO
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/logs/AUTO?lines=50"
@@ -504,14 +624,16 @@ sudo xp update
 **Updates are non-disruptive by design** — a running server keeps working:
 
 - ✅ your existing configs are kept, **including custom ports**
-- ✅ the Psiphon core binary is kept as-is (not re-downloaded)
+- ✅ both core binaries are kept as-is (not re-downloaded)
 - ✅ running tunnels are **not** stopped; autostart is **not** changed
-- ✅ only **new** location configs are added
+- ✅ only **new seed configs** are added
+- ✅ an already-enabled boot unit is migrated to active-only startup
 
-New locations are added but not started automatically. Start them when ready:
+Locations discovered by `xp locations refresh` are inactive and are never
+started automatically. Start one when ready (this marks it active):
 
 ```bash
-sudo xp start all
+sudo xp start DE
 ```
 
 > 🧩 Updates leave existing config files untouched, so an older config base stays
@@ -539,12 +661,13 @@ Remove xPsiphon with one command:
 sudo xp uninstall
 ```
 
-This stops all locations, disables and removes the `xpsiphon.service`, removes
-the `xpsiphon` and `xp` commands, and removes the runtime directories
-(`/run/xpsiphon`, `/var/log/xpsiphon`, `/tmp/psiphon`). Your configs and the
-Psiphon binary in `/etc/psiphon` are **kept** by default.
+This stops all locations, disables and removes `xpsiphon.service`, the location
+refresh timer, and the API service, removes the `xpsiphon` and `xp` commands,
+and removes the runtime directories (`/run/xpsiphon`, `/var/log/xpsiphon`,
+`/tmp/psiphon`). Your configs and both cores in `/etc/psiphon` are **kept** by
+default.
 
-Remove **everything**, including configs and the binary:
+Remove **everything**, including configs and both cores:
 
 ```bash
 sudo xp uninstall --purge
@@ -579,11 +702,16 @@ Default paths:
 
 ```text
 Psiphon binary: /etc/psiphon/psiphon-tunnel-core-x86_64
+Hard-mode core: /etc/psiphon/psiphon-tunnel-core-hard   (optional)
 Configs:        /etc/psiphon/configs
+Location state: /etc/psiphon/configs/state.json          (mode/active, 0600)
+Region cache:   /tmp/psiphon/regions.json
 Data roots:     /tmp/psiphon
 Logs:           /var/log/xpsiphon
 PID files:      /run/xpsiphon
+Hard runtime:   /run/xpsiphon/psiphon.<CODE>.hard.config  (generated, 0600)
 Systemd unit:   /etc/systemd/system/xpsiphon.service
+Refresh units:  /etc/systemd/system/xpsiphon-locations.{service,timer}
 API unit:       /etc/systemd/system/xpsiphon-api.service
 API token:      /etc/psiphon/api-token
 ```
@@ -592,6 +720,7 @@ Runtime overrides (environment variables):
 
 ```bash
 XPSIPHON_BIN=/path/to/psiphon-tunnel-core-x86_64
+XPSIPHON_HARD_BIN=/path/to/psiphon-tunnel-core-hard
 XPSIPHON_CONF_DIR=/path/to/configs
 XPSIPHON_DATA_DIR=/path/to/data
 XPSIPHON_LOG_DIR=/path/to/logs
@@ -640,7 +769,7 @@ full details in [SECURITY.md](SECURITY.md):
   of entropy, stored `0600`, and comparing it is constant-time. Treat it like
   a password; rotate it by deleting the token file or setting
   `XPSIPHON_API_TOKEN`.
-- **systemd sandboxing** is applied to both units (`ProtectSystem=strict`,
+- **systemd sandboxing** is applied to every generated unit (`ProtectSystem=strict`,
   `NoNewPrivileges`, `MemoryDenyWriteExecute`, bounded `ReadWritePaths`), so a
   bug in the manager or the tunnel does not automatically mean the whole
   filesystem is writable. Tunnels still connect normally under the sandbox.
@@ -654,6 +783,17 @@ full details in [SECURITY.md](SECURITY.md):
   cannot run. `--latest-psiphon` (or `XPSIPHON_PSIPHON_URL`) opts out
   deliberately. Generated configs additionally verify downloaded server entries
   with `ServerEntrySignaturePublicKey`.
+- **The hard-mode core is separate and never downloaded automatically.** It is
+  a third-party GPLv3 fork, installed only from a local path you pass to
+  `--hard-core`, with an optional `--hard-core-sha256` check. Treat it as
+  root-executed third-party software and review or build it yourself; normal
+  mode does not use it. The manager never publishes or fetches it.
+- **Location scans use an isolated, temporary data root.** The probe disables
+  local proxy listeners, runs as root in a private directory under the data
+  dir, is killed on every path, and leaves running tunnels untouched. Only the
+  regions advertised by the core's signed lists are recorded; individual
+  server entries are not parsed. `state.json` and the region cache are written
+  atomically with owner-only permissions.
 
 > 🔎 Found a security bug? See [Reporting a vulnerability](#-reporting-a-vulnerability)
 > — please do not open a public issue.
@@ -698,6 +838,48 @@ xp test AUTO
 </details>
 
 <details>
+<summary><code>hard Psiphon core not found</code></summary>
+
+Normal mode is unaffected. Install the optional fork from a local path and give
+the checksum when you have one:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/install.sh) \
+  --hard-core /root/psiphon-tunnel-core-hard \
+  --hard-core-sha256 <sha256>
+sudo xp mode US hard
+sudo xp restart US
+```
+
+</details>
+
+<details>
+<summary>Location scan fails or stays incomplete</summary>
+
+A scan needs the core plus a working route to the signed remote server list. A
+failed scan keeps the previous cache and configs. Try a longer timeout once:
+
+```bash
+sudo xp locations refresh --timeout 90
+xp locations
+```
+
+If it still fails, check `xp logs` for a location that is already running and
+confirm the host can reach the Psiphon bootstrap endpoints. Availability is
+not changed by a failed scan.
+
+</details>
+
+<details>
+<summary>Why does a location show <code>unavailable</code>?</summary>
+
+The last completed scan did not advertise that egress region. The config is
+still valid and is kept. You can try starting it, but a fixed region with no
+advertised server will usually fail to connect. `AUTO` is available whenever
+any region is advertised.
+
+</details>
+<details>
 <summary>Permission errors</summary>
 
 Starting, stopping, restarting, and autostart need root:
@@ -715,8 +897,8 @@ sudo xp stop all
 ```bash
 xp doctor
 xp status
-  xp locations
-  ```
+xp locations
+```
 
 </details>
 
@@ -773,7 +955,10 @@ sudo xp restart all
 - Interactive terminal panel
 - Short command alias: `xp`
 - `AUTO` location on SOCKS `1080` / HTTP `8080`
-- **28** country locations on unique ports (verified against the live client)
+- **28** seed country locations on unique ports, all kept during upgrades
+- **Dynamic location discovery** from the core's signed lists, with `available` / `unavailable` reporting
+- Per-location **normal** or **CDN-fronted hard** mode
+- Optional daily availability refresh timer
 - Customizable per-location SOCKS/HTTP ports (CLI or panel)
 - Start / stop / restart one location or all locations
 - Full status view with server usage and per-process Psiphon CPU/RAM

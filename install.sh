@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_NAME="xpsiphon"
 SHORT_NAME="xp"
-VERSION="2.2.0"
+VERSION="2.3.0"
 GITHUB_REPO="${XPSIPHON_GITHUB_REPO:-IzumiRain/xPsiphon}"
 GITHUB_REF="${XPSIPHON_GITHUB_REF:-main}"
 RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_REF}"
@@ -23,6 +23,7 @@ INSTALL_PATH="${XPSIPHON_INSTALL_PATH:-/usr/local/bin/${APP_NAME}}"
 SHORT_PATH="${XPSIPHON_SHORT_PATH:-/usr/local/bin/${SHORT_NAME}}"
 PSIPHON_DIR="${XPSIPHON_PSIPHON_DIR:-/etc/psiphon}"
 PSIPHON_BIN="${XPSIPHON_BIN:-${PSIPHON_DIR}/psiphon-tunnel-core-x86_64}"
+HARD_BIN="${XPSIPHON_HARD_BIN:-${PSIPHON_DIR}/psiphon-tunnel-core-hard}"
 CONFIG_DIR="${XPSIPHON_CONF_DIR:-${PSIPHON_DIR}/configs}"
 DATA_DIR="${XPSIPHON_DATA_DIR:-/tmp/psiphon}"
 LOG_DIR="${XPSIPHON_LOG_DIR:-/var/log/xpsiphon}"
@@ -34,6 +35,8 @@ install_psiphon=1
 force_psiphon=0
 pin_psiphon=1
 enable_autostart=0
+hard_core_source=""
+hard_core_sha256=""
 offline=0
 manager_python=""
 original_args=("$@")
@@ -76,7 +79,11 @@ Options:
   --force-psiphon     Re-download the Psiphon core binary even if it exists
   --latest-psiphon    Follow the upstream master branch instead of the pinned
                       release (disables SHA-256 verification)
-  --enable-autostart  Enable xpsiphon.service after install
+  --enable-autostart  Enable xpsiphon.service and the daily location refresh timer
+  --hard-core PATH    Install a shirokhorshid-fork hard-mode core at
+                      ${HARD_BIN} (opt-in; never downloaded automatically)
+  --hard-core-sha256 HASH
+                      Verify the --hard-core file before installing it
   --offline           Install without network: use the xpsiphon script and the
                       Psiphon binary placed next to this installer, and do not
                       run apt.
@@ -103,6 +110,22 @@ while [[ $# -gt 0 ]]; do
       ;;
     --enable-autostart)
       enable_autostart=1
+      ;;
+    --hard-core)
+      shift
+      if [[ $# -eq 0 || -z "$1" ]]; then
+        echo "--hard-core requires a path" >&2
+        exit 2
+      fi
+      hard_core_source="$1"
+      ;;
+    --hard-core-sha256)
+      shift
+      if [[ $# -eq 0 || -z "$1" ]]; then
+        echo "--hard-core-sha256 requires a checksum" >&2
+        exit 2
+      fi
+      hard_core_sha256="$1"
       ;;
     --offline)
       offline=1
@@ -495,6 +518,44 @@ install_psiphon_binary() {
   relabel_binary "${PSIPHON_BIN}"
 }
 
+install_hard_core() {
+  if [[ -z "${hard_core_source}" ]]; then
+    if [[ -n "${hard_core_sha256}" ]]; then
+      fail "--hard-core-sha256 was given without --hard-core."
+    fi
+    if [[ -x "${HARD_BIN}" ]]; then
+      log "Hard-mode core already installed: ${HARD_BIN}"
+    fi
+    return
+  fi
+  if [[ ! -f "${hard_core_source}" ]]; then
+    fail "Hard-mode core not found: ${hard_core_source}"
+  fi
+  verify_elf_binary "${hard_core_source}"
+  local tmp
+  tmp="$(mktemp)"
+  install -m 0755 "${hard_core_source}" "${tmp}"
+  if [[ -n "${hard_core_sha256}" ]]; then
+    local sha_result=0
+    verify_sha256 "${tmp}" "${hard_core_sha256}" || sha_result=$?
+    if [[ "${sha_result}" -ne 0 ]]; then
+      rm -f "${tmp}"
+      if [[ "${sha_result}" -eq 2 ]]; then
+        fail "Cannot verify the hard-mode core checksum: no sha256sum, shasum, or openssl."
+      fi
+      fail "Hard-mode core checksum mismatch; nothing was installed."
+    fi
+    log "Hard-mode core SHA-256 verified"
+  else
+    warn "Installing the hard-mode core without a checksum (use --hard-core-sha256)."
+  fi
+  mkdir -p "$(dirname -- "${HARD_BIN}")"
+  install -m 0755 "${tmp}" "${HARD_BIN}"
+  rm -f "${tmp}"
+  relabel_binary "${HARD_BIN}"
+  log "Installed hard-mode core: ${HARD_BIN}"
+}
+
 generate_configs() {
   if [[ "${copy_configs}" -ne 1 ]]; then
     warn "Skipping config generation by request."
@@ -654,15 +715,29 @@ create_dirs() {
 }
 
 enable_service_if_requested() {
-  if [[ "${enable_autostart}" -ne 1 ]]; then
-    return
-  fi
   if ! need_command systemctl; then
-    warn "systemctl not available; cannot enable autostart."
+    if [[ "${enable_autostart}" -eq 1 ]]; then
+      warn "systemctl not available; cannot enable autostart."
+    fi
     return
   fi
-  log "Enabling autostart"
+
+  if [[ "${enable_autostart}" -ne 1 ]]; then
+    # Upgrade an already-enabled unit to the v2.3 ExecStart, but never turn
+    # autostart on for an operator who did not ask for it.
+    if systemctl is-enabled "${APP_NAME}.service" >/dev/null 2>&1; then
+      log "Migrating the existing autostart unit"
+      "${INSTALL_PATH}" autostart on
+      if systemctl is-enabled "${APP_NAME}-locations.timer" >/dev/null 2>&1; then
+        "${INSTALL_PATH}" locations auto on
+      fi
+    fi
+    return
+  fi
+
+  log "Enabling autostart and location refresh"
   "${INSTALL_PATH}" autostart on
+  "${INSTALL_PATH}" locations auto on
 }
 
 post_install_checks() {
@@ -672,6 +747,9 @@ post_install_checks() {
   [[ -x "${SHORT_PATH}" ]] || { echo "Missing shortcut: ${SHORT_PATH}" >&2; failures=$((failures + 1)); }
   if [[ "${install_psiphon}" -eq 1 ]]; then
     [[ -x "${PSIPHON_BIN}" ]] || { echo "Missing executable: ${PSIPHON_BIN}" >&2; failures=$((failures + 1)); }
+  fi
+  if [[ -n "${hard_core_source}" ]]; then
+    [[ -x "${HARD_BIN}" ]] || { echo "Missing executable: ${HARD_BIN}" >&2; failures=$((failures + 1)); }
   fi
   [[ -d "${CONFIG_DIR}" ]] || { echo "Missing config directory: ${CONFIG_DIR}" >&2; failures=$((failures + 1)); }
   [[ -f "${CONFIG_DIR}/psiphon.AUTO.config" ]] || { echo "Missing AUTO config" >&2; failures=$((failures + 1)); }
@@ -689,6 +767,7 @@ fi
 install_packages
 install_manager
 install_psiphon_binary
+install_hard_core
 create_dirs
 generate_configs
 post_install_checks

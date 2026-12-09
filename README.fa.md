@@ -12,7 +12,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-2.2.0-2ea043?style=flat-square)](CHANGELOG.fa.md)
+[![Version](https://img.shields.io/badge/version-2.3.0-2ea043?style=flat-square)](CHANGELOG.fa.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%2F%20Linux-e95420?style=flat-square)](#%EF%B8%8F-قدم-۱--تهیه-یک-سرور)
 [![Dependencies](https://img.shields.io/badge/python-3.8%2B%20(بدون%20نیاز%20به%20pip)-ffd343?style=flat-square)](#)
@@ -43,6 +43,7 @@
 - [منو (پنل تعاملی)](#%EF%B8%8F-منو-پنل-تعاملی)
 - [جدول دستورات سریع](#%EF%B8%8F-جدول-دستورات-سریع)
 - [لوکیشن‌ها و پورت‌ها](#-لوکیشن%E2%80%8Cها-و-پورت%E2%80%8Cها)
+- [لوکیشن‌های پویا، موجودبودن و حالت‌ها](#-لوکیشن%E2%80%8Cهای-پویا-موجودبودن-و-حالت%E2%80%8Cها)
 - [تغییر پورت یک لوکیشن](#-تغییر-پورت-یک-لوکیشن)
 - [پایه کانفیگ و ارتقا](#-پایه-کانفیگ-و-ارتقا)
 - [لاگ‌ها](#-لاگ%E2%80%8Cها)
@@ -115,13 +116,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/inst
 - ✅ دستور اصلی `xpsiphon` **و** میانبر کوتاه `xp` را نصب می‌کند
 - ✅ تمامی فایل‌های کانفیگ لوکیشن‌ها را می‌سازد (حالت خودکار `AUTO` + ۲۸ کشور مختلف)
 - ✅ دایرکتوری‌های لاگ، داده‌ها و run را آماده‌سازی می‌کند
+- ✅ در صورت تمایل، هستهٔ حالت hard را از مسیر محلی نصب می‌کند (هرگز خودکار دانلود نمی‌شود)
 
 پس از پایان نصب، با دستورات زیر از درستی کارکرد آن اطمینان حاصل کنید:
 
 </div>
 
 ```bash
-xp version      # باید چاپ کند: xPsiphon 2.2.0
+xp version      # باید چاپ کند: xPsiphon 2.3.0
 xp doctor       # باید خطوط سبز رنگ OK را نمایش دهد
 ```
 
@@ -202,8 +204,10 @@ xp
 
 پنلی برای شما باز خواهد شد که تنها با فشردن یک کلید می‌توانید:
 
-- 📊 وضعیت کامل تمام سرویس‌ها و منابع سرور را ببینید
+- 📊 وضعیت کامل سرویس‌ها، حالت و موجودبودن لوکیشن‌ها را ببینید
 - ▶️ لوکیشن `AUTO` را روشن کنید، یا لوکیشن دلخواه را Start / Stop / Restart نمایید
+- 🔎 فهرست لوکیشن‌ها را اسکن کنید و `available` / `unavailable` را ببینید
+- 🛡️ حالت هر لوکیشن را بین normal و hard تغییر دهید
 - ⏯️ همه لوکیشن‌ها را با هم روشن یا خاموش کنید
 - 📜 لاگ زنده یک لوکیشن را مشاهده کنید (Live Tail)
 - 🔁 اجرای خودکار هنگام بوت (Autostart) را فعال یا غیرفعال کنید
@@ -226,7 +230,13 @@ xp
 | --- | --- |
 | `xp` | باز کردن پنل تعاملی |
 | `xp status` | نمایش وضعیت سرور و تمامی نمونه‌های فعال Psiphon |
-| `xp locations` | فهرست تمام لوکیشن‌ها، پورت‌ها و مسیر فایل‌های کانفیگ |
+| `xp locations` | فهرست لوکیشن‌ها، حالت، موجودبودن، پورت‌ها و مسیر کانفیگ |
+| `sudo xp locations refresh` | کشف لوکیشن‌ها از فهرست‌های امضاشده سایفون |
+| `sudo xp locations refresh --dry-run` | پیش‌نمایش اسکن بدون تغییر فایل‌ها |
+| `sudo xp locations auto on` / `off` | فعال / غیرفعال کردن تایمر روزانه بررسی موجودبودن |
+| `xp locations auto status` | وضعیت تایمر بررسی لوکیشن‌ها |
+| `sudo xp mode US hard` | استفاده از حالت hard برای یک لوکیشن (نیازمند ری‌استارت) |
+| `sudo xp mode all normal` | بازگرداندن همه لوکیشن‌ها به حالت normal |
 | `sudo xp start AUTO` | روشن کردن لوکیشن خودکار (Auto) |
 | `sudo xp start US` | روشن کردن یک لوکیشن کشوری خاص |
 | `sudo xp start all` | روشن کردن هم‌زمان تمامی لوکیشن‌ها |
@@ -253,7 +263,7 @@ xp
 | `sudo xp api stop` | متوقف‌سازی و حذف سرویس API |
 | `sudo xp update` | به‌روزرسانی درجا (بدون تغییر کانفیگ‌ها و بدون قطعی تونل‌ها) |
 | `sudo xp uninstall` | حذف xPsiphon (حفظ فایل‌های کانفیگ و باینری هسته) |
-| `sudo xp uninstall --purge` | حذف **کامل همه فایل‌ها** |
+| `sudo xp uninstall --purge` | حذف **کامل همه فایل‌ها**، شامل هر دو هسته |
 | `xp version` | نمایش نسخه فعلی نصب‌شده |
 
 <div dir="rtl">
@@ -293,15 +303,99 @@ IN SOCKS 1093 / HTTP 8093     RS SOCKS 1107 / HTTP 8107
 IT SOCKS 1094 / HTTP 8094     SG SOCKS 1108 / HTTP 8108
 ```
 
+## 🔎 لوکیشن‌های پویا، موجودبودن و حالت‌ها
+
 <div dir="rtl">
 
-فهرست این کشورها (**۲۸ منطقه خروجی Egress Region**) مستقیماً با **کلاینت زنده و فعال Psiphon** راستی‌آزمایی شده است — دقیقاً همان مجموعه `AvailableEgressRegions` که هسته `psiphon-tunnel-core` روی همین کانال ارتباطی اعلام می‌کند.
+هر ۲۹ کانفیگ اولیه (یعنی `AUTO` به‌همراه ۲۸ کشور) همیشه نصب می‌شوند؛ اما فهرست منطقه‌های Psiphon می‌تواند تغییر کند. از نسخه ۲.۳.۰ برنامه می‌تواند فهرست فعلی را از خود هسته بگیرد و لوکیشن‌های تازه را اضافه کند، بدون API عمومی و بدون جدول کشورهای ثابت:
 
-> 🧩 **لوکیشن‌های قدیمی (Legacy):** کدهای `BG` (بلغارستان) و `EE` (استونی) صرفاً جهت سازگاری با نسخه‌های گذشته نگه داشته شده‌اند اما در حال حاضر در سرورهای فعال سایفون موجود نیستند. در صورت استفاده نشدن کاملاً بی‌خطرند (لوکیشنی که سروری برای آن نباشد صرفاً وصل نمی‌شود). برای حذف آن‌ها می‌توانید فایل‌های `/etc/psiphon/configs/psiphon.BG.config` و `/etc/psiphon/configs/psiphon.EE.config` را پاک کنید.
+</div>
+
+```bash
+sudo xp locations refresh              # اسکن و افزودن لوکیشن‌های جدید
+sudo xp locations refresh --dry-run    # نمایش نتیجه بدون نوشتن فایل
+sudo xp locations refresh --if-stale   # رد کردن اسکن اگر آخرین موفقیت کمتر از ۷ روز پیش است
+xp locations                           # فهرست همراه با وضعیت موجودبودن
+```
+
+<div dir="rtl">
+
+اسکن یک هسته کوتاه‌عمر را با **دایرکتوری داده موقت و تازه** اجرا می‌کند و شنودگرهای محلی SOCKS/HTTP را غیرفعال نگه می‌دارد؛ بنابراین به تونل‌های در حال اجرا دست نمی‌زند. نتیجه فقط وقتی معتبر است که هسته هم منطقه‌های خروجی را اعلام کند و هم دانلود فهرست سرورهای امضاشده را تأیید کند. اگر اسکن شکست بخورد یا ناقص باشد، کش قبلی و وضعیت موجودبودن دست‌نخورده می‌ماند. برنامه محتوای تک‌تک سرورها را تجزیه نمی‌کند؛ فقط noticeهای خود هسته را می‌خواند.
+
+وضعیت هر لوکیشن بعد از یک اسکن کامل یکی از این مقادیر است:
+
+| مقدار | معنی |
+| --- | --- |
+| `available` | آخرین اسکن کامل این منطقه را اعلام کرده است (برای `AUTO` یعنی هر منطقه‌ای). |
+| `unavailable` | آخرین اسکن کامل این منطقه را اعلام نکرده است. |
+| `unknown` | هنوز اسکن کاملی انجام نشده است. |
+
+> موجودبودن یعنی «فهرست امضاشده سرورها این منطقه خروجی را اعلام کرده است»، نه اینکه واقعاً قابل اتصال باشد. پس از روشن کردن لوکیشن با `xp test CODE` مسیر واقعی ترافیک را بررسی کنید.
+
+لوکیشن‌های کشف‌شده با **اجرای خودکار خاموش** ساخته می‌شوند و هرگز خودکار اجرا نمی‌شوند. شماره پورت لوکیشن‌های موجود هرگز جابه‌جا نمی‌شود؛ لوکیشن جدید اولین جفت آزاد را می‌گیرد (SOCKS از `1081` و HTTP برابر SOCKS + 7000). هر وقت خواستید آن را روشن کنید:
+
+</div>
+
+```bash
+sudo xp start DE
+```
+
+<div dir="rtl">
+
+جزئیات قواعد پروب، قالب کش، API و عیب‌یابی در [docs/dynamic-locations.md](docs/dynamic-locations.md) آمده است.
+
+### تایمر بررسی روزانه
+
+</div>
+
+```bash
+sudo xp locations auto on      # اسکن روزانه با تأخیر تصادفی تا ۶ ساعت
+xp locations auto status
+sudo xp locations auto off
+```
+
+<div dir="rtl">
+
+تایمر دستور `locations refresh --if-stale --quiet` را اجرا می‌کند، پس حداکثر یک اسکن موفق در هر ۷ روز انجام می‌شود. پارامتر `--enable-autostart` در نصب، هم سرویس بوت و هم این تایمر را فعال می‌کند؛ دستور `sudo xp autostart on` فقط سرویس بوت را مدیریت می‌کند.
+
+### حالت normal و hard
+
+هر لوکیشن به‌طور پیش‌فرض در حالت **normal** و با هسته رسمی Psiphon اجرا می‌شود. حالت hard اختیاری و جداگانه است:
+
+</div>
+
+```bash
+sudo xp mode US hard
+sudo xp mode US normal
+sudo xp mode all normal
+```
+
+<div dir="rtl">
+
+حالت hard تونل را به پروتکل‌های CDN-fronted OSSH محدود می‌کند (`FRONTED-MEEK-CDN-OSSH`، `FRONTED-MEEK-CDN-HTTP-OSSH` و `FRONTED-MEEK-CDN-QUIC-OSSH`) و مسیرهای ثابت Fastly/Akamai را اضافه می‌کند. کانفیگ اصلی هرگز تغییر نمی‌کند؛ برای هر پروسه hard یک کانفیگ موقت خصوصی در `/run/xpsiphon/` نوشته می‌شود. برای اعمال تغییر حالت، لوکیشن در حال اجرا را ری‌استارت کنید. جزئیات دقیق در [docs/hard-mode.md](docs/hard-mode.md) آمده است.
+
+هسته hard یک **فورک GPLv3 شخص ثالث** است، نه بیلد رسمی Psiphon، و xPsiphon آن را دانلود نمی‌کند. آن را از مسیر محلی خودتان با نصب‌کننده نصب کنید:
+
+</div>
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/install.sh) \
+  --hard-core /root/psiphon-tunnel-core-hard \
+  --hard-core-sha256 <sha256-of-the-binary>
+```
+
+<div dir="rtl">
+
+پارامتر `--hard-core-sha256` اختیاری اما بسیار توصیه‌شده است. بدون نصب هسته hard، حالت normal کار می‌کند و فقط لوکیشن‌های hard قابل اجرا نیستند.
+
+</div>
+
+## 🔧 تغییر پورت یک لوکیشن
+
+<div dir="rtl">
 
 > 🔒 **پایداری شماره پورت‌ها در تمام به‌روزرسانی‌ها:** لوکیشن‌های جدید در آپدیت‌ها همواره اولین پورت‌های آزاد بعدی را استفاده می‌کنند و پورت‌های موجود جابه‌جا نمی‌شوند؛ بنابراین رول‌های فایروال شما دست‌نخورده باقی مانده و همیشه کار خواهند کرد.
 
-## 🔧 تغییر پورت یک لوکیشن
 
 پورت هر لوکیشن در فایل کانفیگ مستقل خودش قرار دارد. اگر یک پورت پیش‌فرض در سرور شما اشغال باشد (مثلاً برنامه دیگری از `1092` استفاده کند)، می‌توانید به‌راحتی آن را تغییر دهید:
 
@@ -425,18 +519,31 @@ xp test AUTO --speed-url https://speed.cloudflare.com/__down?bytes=1048576
 
 ## 🔁 اجرای خودکار هنگام بوت (Autostart)
 
-برنامه xPsiphon می‌تواند با بالا آمدن و ریبوت سرور، تمام لوکیشن‌های کانفیگ‌شده را خودکار راه‌اندازی کند:
+سرویس بوت فقط لوکیشن‌هایی را اجرا می‌کند که وضعیت **Active** دارند (`Auto on`). تمام لوکیشن‌های اولیه Active هستند؛ لوکیشن تازه‌کشف‌شده با وضعیت خاموش ساخته می‌شود تا اسکن باعث روشن شدن ناخواسته پس از ریبوت نشود. روشن کردن دستی یک لوکیشن، آن را Active می‌کند.
 
 </div>
 
 ```bash
-sudo xp autostart on       # فعال‌سازی اجرای خودکار هنگام بوت
+sudo xp autostart on       # فعال‌سازی سرویس بوت
 sudo xp autostart off      # غیرفعال‌سازی
 xp autostart status        # مشاهده وضعیت فعال بودن
 systemctl status xpsiphon.service
 ```
 
 <div dir="rtl">
+
+برای به‌روزرسانی روزانه فهرست لوکیشن‌ها، تایمر جداگانه را فعال کنید:
+
+</div>
+
+```bash
+sudo xp locations auto on
+xp locations auto status
+```
+
+<div dir="rtl">
+
+واحد بوت دستور `start --autostart all` را اجرا می‌کند و هیچ‌وقت لوکیشنی که ستون `Auto` آن `off` است اجرا نمی‌شود. خاموش کردن یک لوکیشن، وضعیت Active آن را تغییر نمی‌دهد.
 
 ## 🔌 HTTP API
 
@@ -493,8 +600,8 @@ curl -s -H "X-Api-Token: $TOKEN"          http://127.0.0.1:8900/api/status
 | --- | --- | --- |
 | `GET` | `/` | فهرست تمامی اندپوینت‌های در دسترس |
 | `GET` | `/api/version` | نسخه برنامه و منبع به‌روزرسانی |
-| `GET` | `/api/status` | وضعیت کامل سرور به همراه وضعیت تک‌تک لوکیشن‌ها |
-| `GET` | `/api/locations` | فهرست لوکیشن‌های کانفیگ‌شده، پورت‌ها و مسیر کانفیگ‌ها |
+| `GET` | `/api/status` | وضعیت کامل سرور و لوکیشن‌ها، همراه با `location_scan` |
+| `GET` | `/api/locations` | لوکیشن‌ها با حالت، Active، موجودبودن، پورت و مسیر کانفیگ |
 | `GET` | `/api/logs/{LOC}?lines=100` | نمایش انتهای فایل لاگ یک لوکیشن (حداکثر تا ۲۰۰۰ خط) |
 | `GET` | `/api/autostart` | وضعیت اجرای خودکار هنگام بوت |
 | `GET` | `/api/doctor` | اجرای بررسی‌های سلامت سیستم (Doctor) |
@@ -504,12 +611,14 @@ curl -s -H "X-Api-Token: $TOKEN"          http://127.0.0.1:8900/api/status
 | `POST` | `/api/test/{LOC\|all}?timeout=20&no_speed=1` | تست پینگ و سرعت لوکیشن از طریق SOCKS |
 | `POST` | `/api/autostart/{on\|off\|toggle}` | فعال یا غیرفعال کردن اجرای خودکار هنگام بوت |
 | `POST` | `/api/port/{LOC}` | تغییر پورت‌ها با ساختار: `{"socks": 1201, "http": 8201}` |
+| `POST` | `/api/locations/refresh?timeout=60&dry_run=0` | اسکن و ساخت لوکیشن‌های جدید غیرفعال؛ در صورت اسکن هم‌زمان `409` |
+| `POST` | `/api/mode/{LOC\|all}` | تغییر حالت با `{"mode":"normal"}` یا `{"mode":"hard"}` |
 
-پاسخ `/api/status` برای هر لوکیشن یک شیء `tunnel` با فیلدهای `connected`، `region`، `protocol` و `error` دارد که از noticeهای موتور در حال اجرا خوانده می‌شود.
+پاسخ `/api/status` برای هر لوکیشن یک شیء `tunnel` با فیلدهای `connected`، `region`، `protocol` و `error` دارد که از noticeهای موتور در حال اجرا خوانده می‌شود. شیء `location_scan` در سطح بالا سن کش، منطقه‌ها، آخرین موفقیت و آخرین خطا را نشان می‌دهد. `/api/locations` نیز برای هر لوکیشن فیلدهای `mode`، `autostart` و `available` را برمی‌گرداند.
 
 <div dir="rtl">
 
-پارامتر `{LOC}` کد لوکیشن است (`AUTO`، `US`، `DE` و غیره). اندپوینت‌هایی که سیستم را تغییر می‌دهند (`start`، `stop`، `restart`، `autostart` و `port`) نیازمند اجرای سرویس با دسترسی root هستند و در غیر این صورت خطای `403 Forbidden` بازمی‌گردانند — وقتی سرویس را با `sudo xp api start` نصب کنید، این شرط برقرار است.
+پارامتر `{LOC}` کد لوکیشن است (`AUTO`، `US`، `DE` و غیره). اندپوینت‌هایی که سیستم را تغییر می‌دهند (`start`، `stop`، `restart`، `autostart`، `port`، `locations/refresh` و `mode`) نیازمند اجرای سرویس با دسترسی root هستند و در غیر این صورت خطای `403 Forbidden` بازمی‌گردانند — وقتی سرویس را با `sudo xp api start` نصب کنید، این شرط برقرار است.
 
 ### مثال‌های کاربردی
 
@@ -529,6 +638,14 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/start/all"
 curl -s -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"socks":1201,"http":8201}' \
   "$BASE/api/port/US"
+
+# اسکن لوکیشن‌ها و مشاهده موجودبودن
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/locations/refresh?timeout=60"
+
+# تغییر حالت آمریکا به hard (برای اعمال، ری‌استارت کنید)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"mode":"hard"}' \
+  "$BASE/api/mode/US"
 
 # دریافت ۵۰ خط آخر لاگ لوکیشن AUTO
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/logs/AUTO?lines=50"
@@ -564,16 +681,17 @@ sudo xp update
 **طراحی به‌روزرسانی‌ها به گونه‌ای است که هیچ اختلالی در عملکرد سرور ایجاد نمی‌کند** — سرویس‌های فعال به فعالیت خود ادامه می‌دهند:
 
 - ✅ فایل‌های کانفیگ موجود شما حفظ می‌شوند، **شامل پورت‌های شخصی‌سازی‌شده**
-- ✅ فایل باینری هسته Psiphon بدون تغییر باقی می‌ماند (مجدداً دانلود نمی‌شود)
+- ✅ هر دو باینری هسته (normal و hard) بدون تغییر باقی می‌مانند (مجدداً دانلود نمی‌شوند)
 - ✅ تونل‌های فعال **متوقف نمی‌شوند**؛ وضعیت autostart دست‌نخورده می‌ماند
-- ✅ تنها فایل‌های کانفیگ برای لوکیشن‌های **جدید** افزوده می‌شوند
+- ✅ تنها کانفیگ‌های اولیه **جدید** افزوده می‌شوند
+- ✅ واحد بوتِ از قبل فعال، به اجرای فقط لوکیشن‌های Active مهاجرت می‌کند
 
-لوکیشن‌های تازه اضافه می‌شوند اما خودکار اجرا نمی‌شوند. هر زمان تمایل داشتید آن‌ها را روشن کنید:
+لوکیشن‌های کشف‌شده با `xp locations refresh` غیرفعال هستند و هرگز خودکار اجرا نمی‌شوند. هر زمان تمایل داشتید یکی را روشن کنید (با این کار Active می‌شود):
 
 </div>
 
 ```bash
-sudo xp start all
+sudo xp start DE
 ```
 
 <div dir="rtl">
@@ -607,9 +725,9 @@ sudo xp uninstall
 
 <div dir="rtl">
 
-این دستور تمام لوکیشن‌ها را خاموش می‌کند، سرویس `xpsiphon.service` را غیرفعال و حذف می‌نماید، فایل‌های اجرایی `xpsiphon` و `xp` را پاک کرده و دایرکتوری‌های زمان اجرا (`/run/xpsiphon`، `/var/log/xpsiphon` و `/tmp/psiphon`) را حذف می‌کند. به‌صورت پیش‌فرض فایل‌های کانفیگ و باینری Psiphon در دایرکتوری `/etc/psiphon` **نگه‌داشته می‌شوند**.
+این دستور تمام لوکیشن‌ها را خاموش می‌کند، سرویس `xpsiphon.service`، تایمر بررسی لوکیشن‌ها و سرویس API را غیرفعال و حذف می‌نماید، فایل‌های اجرایی `xpsiphon` و `xp` را پاک کرده و دایرکتوری‌های زمان اجرا (`/run/xpsiphon`، `/var/log/xpsiphon` و `/tmp/psiphon`) را حذف می‌کند. به‌صورت پیش‌فرض فایل‌های کانفیگ و هر دو هسته در `/etc/psiphon` **نگه‌داشته می‌شوند**.
 
-حذف **کامل همه‌چیز**، از جمله فایل‌های کانفیگ و باینری هسته:
+حذف **کامل همه‌چیز**، از جمله فایل‌های کانفیگ و هر دو هسته:
 
 </div>
 
@@ -636,8 +754,9 @@ sudo xp uninstall --purge --yes
 <summary>پاک‌سازی دستی (در صورتی که دستور <code>xp</code> از قبل پاک شده باشد)</summary>
 
 ```bash
-sudo systemctl disable --now xpsiphon.service 2>/dev/null || true
+sudo systemctl disable --now xpsiphon.service xpsiphon-locations.timer 2>/dev/null || true
 sudo rm -f /etc/systemd/system/xpsiphon.service
+sudo rm -f /etc/systemd/system/xpsiphon-locations.service /etc/systemd/system/xpsiphon-locations.timer
 sudo systemctl daemon-reload 2>/dev/null || true
 sudo rm -f /usr/local/bin/xpsiphon /usr/local/bin/xp
 sudo rm -rf /run/xpsiphon /var/log/xpsiphon /tmp/psiphon
@@ -654,11 +773,16 @@ sudo rm -rf /etc/psiphon   # تنها در صورتی که مایلید فایل
 
 ```text
 Psiphon binary: /etc/psiphon/psiphon-tunnel-core-x86_64
+Hard-mode core: /etc/psiphon/psiphon-tunnel-core-hard   (اختیاری)
 Configs:        /etc/psiphon/configs
+Location state: /etc/psiphon/configs/state.json          (حالت/Active، ۰۶۰۰)
+Region cache:   /tmp/psiphon/regions.json
 Data roots:     /tmp/psiphon
 Logs:           /var/log/xpsiphon
 PID files:      /run/xpsiphon
+Hard runtime:   /run/xpsiphon/psiphon.<CODE>.hard.config  (ساخته‌شده، ۰۶۰۰)
 Systemd unit:   /etc/systemd/system/xpsiphon.service
+Refresh units:  /etc/systemd/system/xpsiphon-locations.{service,timer}
 API unit:       /etc/systemd/system/xpsiphon-api.service
 API token:      /etc/psiphon/api-token
 ```
@@ -671,6 +795,7 @@ API token:      /etc/psiphon/api-token
 
 ```bash
 XPSIPHON_BIN=/path/to/psiphon-tunnel-core-x86_64
+XPSIPHON_HARD_BIN=/path/to/psiphon-tunnel-core-hard
 XPSIPHON_CONF_DIR=/path/to/configs
 XPSIPHON_DATA_DIR=/path/to/data
 XPSIPHON_LOG_DIR=/path/to/logs
@@ -714,9 +839,11 @@ XPSIPHON_GITHUB_REF=main
 
 - **تنها رابط تحت شبکه، وب‌سرویس HTTP API است** که به‌طور پیش‌فرض تنها روی آدرس محلی `127.0.0.1` شنود می‌کند. تمام درخواست‌ها ملزم به ارسال توکن هستند (تنها از طریق هدر — امکان ارسال توکن در URL به عمد حذف شد، چرا که توکن‌های موجود در URL از طریق فایل `/proc/<pid>/cmdline` برای تمام کاربران محلی سرور قابل‌خواندن بودند)؛ همچنین تلاش‌های ناموفق مکرر از یک آدرس IP با پاسخ `429` محدود (Throttle) می‌شوند.
 - **توکن API ارزشی معادل دسترسی کاربری root دارد.** این توکن با ۱۹۲ بیت آنتروپی رمزنگاری تولید شده، با مجوز دسترسی امن `0600` ذخیره می‌گردد و مقایسه آن به‌صورت زمان ثابت (Constant-time) انجام می‌شود. با آن همانند یک رمز عبور حیاتی رفتار کنید؛ جهت تغییر و چرخش توکن (Rotate) می‌توانید فایل آن را حذف کرده یا متغیر محیطی `XPSIPHON_API_TOKEN` را مقداردهی کنید.
-- **اعمال سندباکس حفاظتی systemd** برای هر دو سرویس (`ProtectSystem=strict`، `NoNewPrivileges`، `MemoryDenyWriteExecute` و محدودسازی مسیرها با `ReadWritePaths`)، تا بروز هرگونه باگ احتمالی در اسکریپت مدیر یا پروسه تونل، منجر به دسترسی نوشتن روی کل فایل‌سیستم نشود. در عین حال، عملکرد عادی اتصال تونل‌ها تحت این سندباکس حفظ می‌شود.
+- **اعمال سندباکس حفاظتی systemd** برای تمام واحدهای ساخته‌شده (`ProtectSystem=strict`، `NoNewPrivileges`، `MemoryDenyWriteExecute` و محدودسازی مسیرها با `ReadWritePaths`)، تا بروز هرگونه باگ احتمالی در اسکریپت مدیر یا پروسه تونل، منجر به دسترسی نوشتن روی کل فایل‌سیستم نشود. در عین حال، عملکرد عادی اتصال تونل‌ها تحت این سندباکس حفظ می‌شود.
 - **اعتبارسنجی دایرکتوری‌های زمان اجرا** — اسکریپت مدیر از پذیرش پوشه داده‌ای که کاربر دیگری از قبل در `/tmp` ایجاد کرده باشد خودداری می‌کند (این یک روش حمله محلی شناخته‌شده علیه سرویس‌های دارای دسترسی root است).
 - **هسته Psiphon قفل‌شده (Pinned) و با بررسی SHA-256 نصب می‌شود.** نصب‌کننده یک نسخه بازبینی‌شده از پروژه اصلی (کامیت `196a723`) را دریافت می‌کند و اگر هش SHA-256 آن مطابقت نداشته باشد، از نصب خودداری می‌کند؛ همچنین پیش از اجرا با دسترسی root، وجود هدر اجرایی ELF/x86-64 را بررسی می‌کند. بنابراین یک فایل تغییرکرده در بالادست نمی‌تواند اجرا شود. گزینه `--latest-psiphon` (یا `XPSIPHON_PSIPHON_URL`) به‌صورت آگاهانه این قفل را غیرفعال می‌کند. کانفیگ‌های ساخته‌شده نیز سرورهای دریافت‌شده را با `ServerEntrySignaturePublicKey` بررسی می‌کنند.
+- **هسته حالت hard جداگانه است و هرگز خودکار دانلود نمی‌شود.** این یک فورک GPLv3 شخص ثالث است که فقط از مسیر محلی با پارامتر `--hard-core` نصب می‌شود و بررسی اختیاری `--hard-core-sha256` دارد. آن را مانند هر نرم‌افزار شخص ثالثی که با دسترسی root اجرا می‌شود ارزیابی کنید؛ حالت normal از آن استفاده نمی‌کند.
+- **اسکن لوکیشن‌ها در یک دایرکتوری داده موقت و ایزوله انجام می‌شود.** پروب شنودگرهای محلی را غیرفعال می‌کند، در دایرکتوری خصوصی زیر پوشه داده اجرا می‌شود، در تمام مسیرها متوقف می‌شود و به تونل‌های در حال اجرا دست نمی‌زند. فقط منطقه‌های اعلام‌شده در فهرست‌های امضاشده ذخیره می‌شوند و محتوای تک‌تک سرورها تجزیه نمی‌شود. فایل `state.json` و کش منطقه‌ها به‌صورت اتمیک و با مجوز مالک نوشته می‌شوند.
 
 > 🔎 آیا باگ یا مشکل امنیتی پیدا کرده‌اید؟ به بخش [گزارش آسیب‌پذیری](#-گزارش-آسیب%E2%80%8Cپذیری) مراجعه کنید — لطفاً از ثبت گزارش‌های امنیتی در Issueهای عمومی خودداری فرمایید.
 
@@ -750,6 +877,42 @@ bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/inst
 sudo xp start AUTO
 xp test AUTO
 ```
+
+</details>
+
+<details>
+<summary>خطای <code>hard Psiphon core not found</code></summary>
+
+حالت normal بدون مشکل کار می‌کند. فورک اختیاری را از مسیر محلی نصب کنید:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/install.sh) \
+  --hard-core /root/psiphon-tunnel-core-hard \
+  --hard-core-sha256 <sha256>
+sudo xp mode US hard
+sudo xp restart US
+```
+
+</details>
+
+<details>
+<summary>اسکن لوکیشن‌ها شکست می‌خورد یا ناقص است</summary>
+
+برای نتیجه معتبر، هسته باید به فهرست سرورهای امضاشده دسترسی داشته باشد. اسکن ناموفق کش قبلی را حفظ می‌کند. یک‌بار با مهلت بیشتر امتحان کنید:
+
+```bash
+sudo xp locations refresh --timeout 90
+xp locations
+```
+
+موجودبودن با اسکن ناموفق تغییر نمی‌کند.
+
+</details>
+
+<details>
+<summary>چرا یک لوکیشن <code>unavailable</code> است؟</summary>
+
+آخرین اسکن کامل آن منطقه را اعلام نکرده است. کانفیگ همچنان معتبر و محفوظ است. تلاش برای اجرا ممکن است ناموفق بماند تا سرور آن منطقه برگردد. `AUTO` تا وقتی حداقل یک منطقه اعلام شده باشد موجود است.
 
 </details>
 
@@ -820,7 +983,10 @@ sudo xp restart all
 - پنل ترمینالی تعاملی و کاربرپسند
 - میانبر کوتاه خط فرمان: `xp`
 - لوکیشن خودکار `AUTO` روی پورت‌های SOCKS `1080` و HTTP `8080`
-- **۲۸** لوکیشن کشوری روی پورت‌های یکتا و مجزا (راستی‌آزمایی‌شده با کلاینت زنده سایفون)
+- **۲۸** لوکیشن اولیه کشوری روی پورت‌های یکتا؛ همه در به‌روزرسانی حفظ می‌شوند
+- **کشف پویای لوکیشن‌ها** از فهرست‌های امضاشده هسته، همراه با نمایش `available` / `unavailable`
+- حالت **normal** یا **CDN-fronted hard** برای هر لوکیشن به‌صورت جداگانه
+- تایمر اختیاری بررسی روزانه موجودبودن
 - امکان شخصی‌سازی پورت‌های SOCKS و HTTP برای هر لوکیشن (از طریق CLI یا پنل)
 - قابلیت روشن (Start)، خاموش (Stop) و راه‌اندازی مجدد (Restart) یک لوکیشن یا تمامی آن‌ها
 - نمایش وضعیت جامع سرور شامل مصرف کلی و مصرف CPU/RAM به ازای هر پروسه Psiphon

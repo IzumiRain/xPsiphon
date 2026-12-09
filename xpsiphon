@@ -30,11 +30,12 @@ from typing import Sequence
 from urllib.parse import parse_qs, urlparse
 
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 APP_NAME = "xpsiphon"
 SHORT_NAME = "xp"
 SERVICE_NAME = "xpsiphon.service"
 DEFAULT_BIN = "/etc/psiphon/psiphon-tunnel-core-x86_64"
+DEFAULT_HARD_BIN = "/etc/psiphon/psiphon-tunnel-core-hard"
 DEFAULT_CONF_DIR = "/etc/psiphon/configs"
 DEFAULT_DATA_DIR = "/tmp/psiphon"
 DEFAULT_LOG_DIR = "/var/log/xpsiphon"
@@ -48,6 +49,8 @@ ONE_LINE_INSTALL = f"bash <(curl -fsSL {INSTALLER_URL})"
 DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1048576"
 API_SERVICE_NAME = "xpsiphon-api.service"
+LOCATIONS_SERVICE_NAME = "xpsiphon-locations.service"
+LOCATIONS_TIMER_NAME = "xpsiphon-locations.timer"
 DEFAULT_API_HOST = "127.0.0.1"
 DEFAULT_API_PORT = 8900
 DEFAULT_API_TOKEN_FILE = "/etc/psiphon/api-token"
@@ -134,6 +137,51 @@ CONFIG_BASE: dict = {
     "EnableFeedbackUpload": False,
 }
 
+# CDN fronting is a fork-only feature. These protocols and config keys do not
+# exist in the upstream Psiphon core, so a hard location must never be started
+# with the normal binary: it would silently ignore the overlay.
+HARD_CORE_REVISION = "520f37c980df6909830ad541b42c305e648ed60d"
+HARD_CDN_PROTOCOLS = [
+    "FRONTED-MEEK-CDN-OSSH",
+    "FRONTED-MEEK-CDN-HTTP-OSSH",
+    "FRONTED-MEEK-CDN-QUIC-OSSH",
+]
+HARD_FASTLY_VERIFY_NAMES = [
+    "www.python.org",
+    "pypi.org",
+    "fastly.com",
+    "www.fastly.com",
+    "developer.fastly.com",
+    "githubassets.com",
+    "github.com",
+    "github.io",
+    "githubusercontent.com",
+]
+# Edge addresses used by the shirokhorshid Android client for its built-in
+# Fastly/Akamai scan. The scan can discover newer edges; these stay as a
+# deterministic fallback for the first attempt.
+HARD_EDGE_IPS = [
+    "23.215.0.206",
+    "23.215.0.203",
+    "23.212.250.91",
+    "23.212.250.78",
+    "23.12.147.13",
+    "23.12.147.29",
+    "23.73.207.8",
+    "23.73.207.15",
+    "92.123.102.43",
+]
+HARD_VERIFY_SUFFIXES = [
+    "a248.e.akamai.net",
+    "a.akamaized.net",
+    "a.akamaized-staging.net",
+    "a.akamaihd.net",
+    "a.akamaihd-staging.net",
+    "www.akamai.com",
+]
+REGIONS_FILENAME = "regions.json"
+REGION_REFRESH_STALE_SECONDS = 7 * 24 * 60 * 60
+
 
 @dataclass(frozen=True)
 class Paths:
@@ -146,6 +194,7 @@ class Paths:
     api_token_file: Path
     api_service_path: Path
     command_path: str
+    hard_bin: Path = Path(DEFAULT_HARD_BIN)
 
 
 @dataclass(frozen=True)
@@ -207,6 +256,7 @@ def build_paths() -> Paths:
         api_token_file=env_path("XPSIPHON_API_TOKEN_FILE", DEFAULT_API_TOKEN_FILE),
         api_service_path=env_path("XPSIPHON_API_SERVICE_PATH", DEFAULT_API_SERVICE_PATH),
         command_path=command_path,
+        hard_bin=env_path("XPSIPHON_HARD_BIN", DEFAULT_HARD_BIN),
     )
 
 
@@ -325,6 +375,397 @@ def write_json_config(path: Path, data: dict) -> None:
                 os.unlink(tmp_name)
             except OSError:
                 pass
+
+
+def write_private_json(path: Path, data: dict) -> None:
+    """Atomically write manager state with owner-only permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def location_state_path(paths: Paths) -> Path:
+    return paths.conf_dir / "state.json"
+
+
+def load_location_state(paths: Paths) -> dict:
+    """Load the mode/autostart state; missing or bad state means defaults."""
+    empty = {"version": 1, "locations": {}}
+    path = location_state_path(paths)
+    if not path.exists():
+        return empty
+    try:
+        data = read_json_config(path)
+    except ValueError as exc:
+        print_warning(f"ignoring bad location state: {exc}")
+        return empty
+    if not isinstance(data, dict) or not isinstance(data.get("locations"), dict):
+        print_warning(f"ignoring bad location state: {path}")
+        return empty
+    return {"version": 1, "locations": data["locations"]}
+
+
+def save_location_state(paths: Paths, state: dict) -> None:
+    write_private_json(location_state_path(paths), {"version": 1, "locations": state.get("locations", {})})
+
+
+def location_settings(paths: Paths, code: str) -> tuple[str, bool]:
+    entry = load_location_state(paths)["locations"].get(code, {})
+    if not isinstance(entry, dict):
+        entry = {}
+    mode = str(entry.get("mode", "normal")).lower()
+    if mode not in {"normal", "hard"}:
+        mode = "normal"
+    return mode, bool(entry.get("autostart", True))
+
+
+def update_location_settings(paths: Paths, code: str, **changes: object) -> None:
+    state = load_location_state(paths)
+    entries = state["locations"]
+    entry = entries.get(code, {})
+    if not isinstance(entry, dict):
+        entry = {}
+    entry.update(changes)
+    entries[code] = entry
+    save_location_state(paths, state)
+
+
+def region_cache_path(paths: Paths) -> Path:
+    return paths.data_dir / REGIONS_FILENAME
+
+
+def load_region_cache(paths: Paths) -> dict:
+    path = region_cache_path(paths)
+    if not path.exists():
+        return {}
+    try:
+        data = read_json_config(path)
+    except ValueError as exc:
+        print_warning(f"ignoring bad location scan cache: {exc}")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    regions = data.get("regions")
+    if not isinstance(regions, list):
+        return {}
+    cleaned = sorted({str(code).upper() for code in regions if isinstance(code, str) and re.fullmatch(r"[A-Za-z]{2}", code)})
+    result = dict(data)
+    result["regions"] = cleaned
+    return result
+
+
+def save_region_cache(paths: Paths, regions: Sequence[str], duration: float, error: str | None = None) -> None:
+    clean = sorted({code.upper() for code in regions if re.fullmatch(r"[A-Za-z]{2}", code)})
+    now = time.time()
+    previous = load_region_cache(paths)
+    data = {
+        "version": 1,
+        "last_attempt": now,
+        "last_success": now if clean and error is None else previous.get("last_success"),
+        "duration": round(duration, 2),
+        "regions": clean,
+    }
+    if error:
+        data["last_error"] = trim(error, 300)
+        if not clean and previous.get("regions"):
+            data["regions"] = previous["regions"]
+    write_private_json(region_cache_path(paths), data)
+
+
+def availability_for(code: str, cache: dict) -> str:
+    """Return available/unavailable, or unknown before the first completed scan."""
+    regions = cache.get("regions") if isinstance(cache, dict) else None
+    if not regions or not cache.get("last_success"):
+        return "unknown"
+    if code.upper() == "AUTO":
+        return "available"
+    return "available" if code.upper() in regions else "unavailable"
+
+
+def scan_age_text(cache: dict) -> str:
+    stamp = cache.get("last_success") if isinstance(cache, dict) else None
+    if not isinstance(stamp, (int, float)) or stamp <= 0:
+        return "never"
+    age = max(0, int(time.time() - stamp))
+    if age < 60:
+        return "just now"
+    if age < 3600:
+        return f"{age // 60}m ago"
+    if age < 86400:
+        return f"{age // 3600}h ago"
+    return f"{age // 86400}d ago"
+
+
+@dataclass(frozen=True)
+class RegionProbe:
+    regions: list[str]
+    downloads: int
+    candidates: int
+    duration: float
+    error: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.regions) and self.downloads > 0
+
+
+def parse_probe_notices(text: str) -> tuple[list[str], int, int]:
+    regions: set[str] = set()
+    downloads = 0
+    candidates = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            notice = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(notice, dict):
+            continue
+        data = notice.get("data")
+        if not isinstance(data, dict):
+            data = {}
+        kind = notice.get("noticeType")
+        if kind == "AvailableEgressRegions":
+            values = data.get("regions")
+            if isinstance(values, list):
+                for value in values:
+                    if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{2}", value):
+                        code = value.upper()
+                        if code != "AUTO":
+                            regions.add(code)
+        elif kind == "RemoteServerListResourceDownloaded":
+            downloads += 1
+        elif kind == "CandidateServers":
+            count = data.get("count")
+            if isinstance(count, int):
+                candidates = max(candidates, count)
+    return sorted(regions), downloads, candidates
+
+
+def probe_regions(paths: Paths, timeout: int = 60, disable_tunnels: bool = False) -> RegionProbe:
+    """Ask a short-lived core which egress regions its signed lists advertise.
+
+    The probe has its own fresh data root and disabled local proxies, so it can
+    never disturb a running location. It is killed in all paths and its data is
+    removed afterward.
+    """
+    ensure_dirs(paths)
+    problem = None
+    if not paths.psiphon_bin.exists():
+        problem = f"Psiphon binary not found: {paths.psiphon_bin}"
+    elif not os.access(paths.psiphon_bin, os.X_OK):
+        problem = f"Psiphon binary is not executable: {paths.psiphon_bin}"
+    if problem:
+        return RegionProbe([], 0, 0, 0.0, problem)
+
+    started = time.time()
+    root = Path(tempfile.mkdtemp(prefix=".probe.", dir=str(paths.data_dir)))
+    log_path = root / "probe.log"
+    config_path = root / "probe.config"
+    process = None
+    try:
+        config = dict(CONFIG_BASE)
+        config.update(
+            {
+                "DisableLocalSocksProxy": True,
+                "DisableLocalHTTPProxy": True,
+                "EmitDiagnosticNotices": True,
+                "EmitDiagnosticNetworkParameters": False,
+                "EstablishTunnelTimeoutSeconds": 300,
+            }
+        )
+        if disable_tunnels:
+            config["DisableTunnels"] = True
+        write_json_config(config_path, config)
+        env = os.environ.copy()
+        env.update(go_runtime_env())
+        with log_path.open("ab", buffering=0) as log_handle:
+            process = subprocess.Popen(
+                [str(paths.psiphon_bin), "-config", str(config_path), "-dataRootDirectory", str(root)],
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=env,
+            )
+        deadline = started + max(5, timeout)
+        last_region_at = started
+        last_regions: list[str] = []
+        while time.time() < deadline:
+            regions, downloads, candidates = parse_probe_notices(tail_log_text(log_path))
+            if regions:
+                if regions != last_regions:
+                    last_regions = regions
+                    last_region_at = time.time()
+                if downloads > 0 and time.time() - last_region_at >= 1.5:
+                    break
+            if process.poll() is not None:
+                break
+            time.sleep(0.25)
+        regions, downloads, candidates = parse_probe_notices(tail_log_text(log_path))
+        duration = time.time() - started
+        if not regions:
+            return RegionProbe([], downloads, candidates, duration, "no egress regions were advertised")
+        if downloads == 0:
+            return RegionProbe(regions, downloads, candidates, duration, "server list was not downloaded")
+        return RegionProbe(regions, downloads, candidates, duration, None)
+    except OSError as exc:
+        return RegionProbe([], 0, 0, time.time() - started, str(exc))
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(process.pid, signal.SIGTERM)
+                else:
+                    process.terminate()
+                process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except OSError:
+                    pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@dataclass(frozen=True)
+class RefreshResult:
+    ok: bool
+    events: list[tuple[str, str]]
+    created: list[str]
+    probe: RegionProbe
+
+
+_refresh_claim_lock = threading.Lock()
+_refresh_claimed = False
+
+
+def _claim_refresh() -> bool:
+    """Take the process-wide refresh claim without waiting."""
+    global _refresh_claimed
+    with _refresh_claim_lock:
+        if _refresh_claimed:
+            return False
+        _refresh_claimed = True
+        return True
+
+
+def _release_refresh_claim() -> None:
+    global _refresh_claimed
+    with _refresh_claim_lock:
+        _refresh_claimed = False
+
+
+def allocate_location_ports(existing: Sequence[Location]) -> tuple[int, int]:
+    used: set[int] = set()
+    for location in existing:
+        for value in (location.socks_port, location.http_port):
+            if str(value).isdigit():
+                used.add(int(value))
+    socks = 1081
+    while socks < 60000:
+        http = socks + 7000
+        if socks not in used and http not in used and http <= 65535:
+            return socks, http
+        socks += 1
+    raise SystemExit("no free SOCKS/HTTP port pair found")
+
+
+def new_location_config(code: str, socks: int, http: int) -> dict:
+    data = dict(CONFIG_BASE)
+    data["EgressRegion"] = code
+    data["LocalSocksProxyPort"] = socks
+    data["LocalHttpProxyPort"] = http
+    return data
+
+
+def refresh_locations(
+    paths: Paths,
+    timeout: int = 60,
+    dry_run: bool = False,
+    if_stale: bool = False,
+    disable_tunnels: bool = False,
+    claimed: bool = False,
+) -> RefreshResult:
+    """Probe Psiphon once and create newly advertised locations without starting them."""
+    events: list[tuple[str, str]] = []
+    if not claimed and not _claim_refresh():
+        return RefreshResult(False, [("error", "a location refresh is already running")], [], RegionProbe([], 0, 0, 0.0))
+    try:
+        cache = load_region_cache(paths)
+        last_success = cache.get("last_success")
+        if if_stale and isinstance(last_success, (int, float)) and time.time() - last_success < REGION_REFRESH_STALE_SECONDS:
+            events.append(("info", f"location scan is fresh ({scan_age_text(cache)}); nothing to do"))
+            return RefreshResult(True, events, [], RegionProbe(list(cache.get("regions") or []), 1, 0, 0.0))
+
+        probe = probe_regions(paths, timeout=timeout, disable_tunnels=disable_tunnels)
+        if not probe.complete:
+            save_region_cache(paths, [], probe.duration, probe.error or "scan was incomplete")
+            events.append(("error", f"location scan failed: {probe.error or 'incomplete result'}"))
+            events.append(("warning", "existing configs and the previous availability cache were kept"))
+            return RefreshResult(False, events, [], probe)
+
+        locations = discover_locations(paths)
+        existing = {location.code for location in locations}
+        new_codes = [code for code in probe.regions if code not in existing]
+        created: list[str] = []
+        for code in new_codes:
+            socks, http = allocate_location_ports(locations)
+            verb = "would create" if dry_run else "created"
+            events.append(("info", f"{code}: available; {verb} config with SOCKS {socks} / HTTP {http}"))
+            if dry_run:
+                created.append(code)
+                # Keep the hypothetical allocation visible so several new
+                # regions in one preview do not all report the same ports.
+                locations.append(
+                    Location(
+                        code=code,
+                        name=code,
+                        config_path=paths.conf_dir / f"psiphon.{code}.config",
+                        socks_port=str(socks),
+                        http_port=str(http),
+                    )
+                )
+                continue
+            # Mark inactive before writing the config so a crash cannot make a
+            # newly discovered location start on the next service boot.
+            update_location_settings(paths, code, mode="normal", autostart=False)
+            location = Location(
+                code=code,
+                name=code,
+                config_path=paths.conf_dir / f"psiphon.{code}.config",
+                socks_port=str(socks),
+                http_port=str(http),
+            )
+            write_json_config(location.config_path, new_location_config(code, socks, http))
+            locations.append(location)
+            created.append(code)
+
+        if not dry_run:
+            save_region_cache(paths, probe.regions, probe.duration)
+        events.append(("info", f"scan complete: {len(probe.regions)} region(s), {len(created)} new location(s) in {probe.duration:.1f}s"))
+        if dry_run and created:
+            events.append(("info", "dry run: no configs or state were written"))
+        return RefreshResult(True, events, created, probe)
+    finally:
+        _release_refresh_claim()
 
 
 def config_base_summary() -> list[list[str]]:
@@ -478,6 +919,91 @@ def log_file(paths: Paths, location: Location) -> Path:
     return paths.log_dir / f"psiphon.{location.code}.log"
 
 
+def hard_runtime_config(paths: Paths, location: Location) -> Path:
+    return paths.run_dir / f"psiphon.{location.code}.hard.config"
+
+
+def hard_dial_overrides() -> list[dict]:
+    """Static bootstrap routes matching the shirokhorshid Android client."""
+    overrides: list[dict] = [
+        {
+            "OverrideID": "fastly-provider",
+            "MatchFrontingProviderIDRegexes": ["(?i)fastly"],
+            "DialAddresses": ["pypi.org"],
+            "SNIServerName": "pypi.org",
+            "VerifyServerNames": list(HARD_FASTLY_VERIFY_NAMES),
+            "ALPNProtocols": ["h2", "http/1.1"],
+            "TLSProfile": "Chrome-83",
+        },
+        {
+            "OverrideID": "fastly-address",
+            "MatchDialAddressRegexes": ["(?i)(fastly|pypi|python|github)"],
+            "DialAddresses": ["pypi.org"],
+            "SNIServerName": "pypi.org",
+            "VerifyServerNames": list(HARD_FASTLY_VERIFY_NAMES),
+            "ALPNProtocols": ["h2", "http/1.1"],
+            "TLSProfile": "Chrome-83",
+        },
+    ]
+    for index, ip in enumerate(HARD_EDGE_IPS, start=1):
+        names = [ip, *HARD_VERIFY_SUFFIXES]
+        overrides.append(
+            {
+                "OverrideID": f"edge-{index}",
+                "MatchDialAddressRegexes": [".*"],
+                "DialAddresses": [ip],
+                "SNIServerName": ip,
+                "VerifyServerNames": names,
+                "ALPNProtocols": ["http/1.1"],
+                "TLSProfile": "Chrome-83",
+            }
+        )
+    return overrides
+
+
+def hard_config_overlay() -> dict:
+    return {
+        "LimitTunnelProtocols": list(HARD_CDN_PROTOCOLS),
+        "DisableTactics": True,
+        "FrontedMeekCDNScanUseBuiltInSpec": True,
+        "FrontedMeekDialOverridesProbability": 1.0,
+        "EmitDiagnosticNotices": True,
+        "FrontedMeekDialOverrides": hard_dial_overrides(),
+    }
+
+
+def write_hard_runtime_config(paths: Paths, location: Location) -> Path:
+    """Write a private runtime-only config, leaving the operator config untouched."""
+    data = read_json_config(location.config_path)
+    data.update(hard_config_overlay())
+    path = hard_runtime_config(paths, location)
+    write_private_json(path, data)
+    return path
+
+
+def remove_hard_runtime_config(paths: Paths, location: Location) -> None:
+    hard_runtime_config(paths, location).unlink(missing_ok=True)
+
+
+def hard_binary_problem(paths: Paths) -> str | None:
+    if not paths.hard_bin.exists():
+        return (
+            f"hard Psiphon core not found: {paths.hard_bin}\n"
+            "Install it with the bootstrap installer flag --hard-core /path/to/psiphon-tunnel-core-hard"
+        )
+    if not os.access(paths.hard_bin, os.X_OK):
+        return f"hard Psiphon core is not executable: {paths.hard_bin}"
+    return None
+
+
+def allowed_config_paths(paths: Paths, location: Location) -> set[str]:
+    return {str(location.config_path), str(hard_runtime_config(paths, location))}
+
+
+def allowed_binaries(paths: Paths) -> set[str]:
+    return {str(paths.psiphon_bin), str(paths.hard_bin)}
+
+
 def read_pid(path: Path) -> int | None:
     try:
         value = path.read_text(encoding="utf-8").strip()
@@ -512,7 +1038,11 @@ def pid_matches_location(pid: int, paths: Paths, location: Location) -> bool:
     cmdline = read_proc_cmdline(pid)
     if not cmdline:
         return False
-    return str(location.config_path) in cmdline and str(paths.psiphon_bin) in cmdline
+    config_paths = allowed_config_paths(paths, location)
+    binaries = allowed_binaries(paths)
+    config_match = any(path in cmdline for path in config_paths)
+    binary_match = any(path in cmdline for path in binaries)
+    return config_match and binary_match
 
 
 def pid_from_file(paths: Paths, location: Location) -> int | None:
@@ -911,6 +1441,19 @@ def tail_log_text(path: Path, limit: int = TUNNEL_LOG_TAIL_BYTES) -> str:
         return ""
 
 
+def empty_tunnel_state() -> dict:
+    return {
+        "connected": False,
+        "region": None,
+        "protocol": None,
+        "error": None,
+        "server_list": None,
+        "candidates": None,
+        "regions": [],
+        "cdn_scan": None,
+    }
+
+
 def tunnel_state_from_log(path: Path) -> dict:
     """Derive the live tunnel state from the core's JSON notice stream.
 
@@ -918,7 +1461,7 @@ def tunnel_state_from_log(path: Path) -> dict:
     carried traffic come from the `ConnectedServerRegion` and connection
     notices, which is what this reports.
     """
-    state: dict = {"connected": False, "region": None, "protocol": None, "error": None}
+    state: dict = empty_tunnel_state()
     for line in tail_log_text(path).splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -934,7 +1477,7 @@ def tunnel_state_from_log(path: Path) -> dict:
         if not isinstance(data, dict):
             data = {}
         if kind in TUNNEL_START_NOTICES:
-            state = {"connected": False, "region": None, "protocol": None, "error": None}
+            state = empty_tunnel_state()
         elif kind == "ConnectedServerRegion":
             region = data.get("serverRegion")
             if isinstance(region, str) and region:
@@ -944,6 +1487,36 @@ def tunnel_state_from_log(path: Path) -> dict:
             protocol = data.get("protocol")
             if isinstance(protocol, str) and protocol:
                 state["protocol"] = protocol
+        elif kind == "RemoteServerListResourceDownloaded":
+            state["server_list"] = {
+                "bytes": data.get("bytes"),
+                "duration": data.get("duration"),
+            }
+        elif kind == "CandidateServers":
+            count = data.get("count")
+            if isinstance(count, int):
+                state["candidates"] = count
+        elif kind == "AvailableEgressRegions":
+            values = data.get("regions")
+            if isinstance(values, list):
+                state["regions"] = sorted(
+                    str(value).upper()
+                    for value in values
+                    if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{2}", value)
+                )
+        elif kind == "Info":
+            message = str(data.get("message") or "")
+            scan_state = None
+            if "cdn fronting scan active" in message:
+                scan_state = "active"
+            elif "cdn fronting scan progress" in message:
+                scan_state = "working"
+            elif "cdn fronting scan found" in message:
+                scan_state = "found"
+            elif "cdn fronting scan exhausted" in message:
+                scan_state = "exhausted"
+            if scan_state:
+                state["cdn_scan"] = {"state": scan_state}
         elif kind == "Tunnels":
             count = data.get("count")
             if isinstance(count, int):
@@ -1012,6 +1585,18 @@ def print_status(paths: Paths) -> int:
         print_warning(f"no configs found in {paths.conf_dir}")
         return 1
 
+    cache = load_region_cache(paths)
+    overview = []
+    for location in locations:
+        mode, autostart = location_settings(paths, location.code)
+        overview.append([
+            location.code,
+            mode,
+            "on" if autostart else "off",
+            availability_for(location.code, cache),
+        ])
+    print(table(["Loc", "Mode", "Auto", "Available"], overview))
+    print()
     rows, total_cpu, total_mem, running_count = status_rows(paths, locations)
     print(table(["Loc", "State", "PID", "CPU%", "MEM%", "RSS", "Uptime", "SOCKS", "HTTP"], rows))
     tunnel = tunnel_rows(paths, locations)
@@ -1349,44 +1934,67 @@ def start_location(paths: Paths, location: Location) -> tuple[bool, str]:
                 f"change it with 'sudo {APP_NAME} port {location.code} --socks 1200 --http 8200'",
             )
 
-    if not paths.psiphon_bin.exists():
-        raise SystemExit(
-            f"Psiphon binary not found: {paths.psiphon_bin}\n"
-            f"Install everything with:\n  {ONE_LINE_INSTALL}"
-        )
-    if not os.access(paths.psiphon_bin, os.X_OK):
-        raise SystemExit(
-            f"Psiphon binary is not executable: {paths.psiphon_bin}\n"
-            f"Fix by running:\n  chmod +x {paths.psiphon_bin}\n"
-            f"or reinstall with:\n  {ONE_LINE_INSTALL}"
-        )
+    mode, _ = location_settings(paths, location.code)
+    hard = mode == "hard"
+    binary = paths.hard_bin if hard else paths.psiphon_bin
+    if hard:
+        problem = hard_binary_problem(paths)
+        if problem:
+            return False, f"{location.code}: {problem}"
+    else:
+        if not paths.psiphon_bin.exists():
+            raise SystemExit(
+                f"Psiphon binary not found: {paths.psiphon_bin}\n"
+                f"Install everything with:\n  {ONE_LINE_INSTALL}"
+            )
+        if not os.access(paths.psiphon_bin, os.X_OK):
+            raise SystemExit(
+                f"Psiphon binary is not executable: {paths.psiphon_bin}\n"
+                f"Fix by running:\n  chmod +x {paths.psiphon_bin}\n"
+                f"or reinstall with:\n  {ONE_LINE_INSTALL}"
+            )
 
     root = data_root(paths, location)
     root.mkdir(parents=True, exist_ok=True)
     log_path = log_file(paths, location)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if hard:
+        try:
+            config_path = write_hard_runtime_config(paths, location)
+        except (OSError, ValueError) as exc:
+            return False, f"{location.code}: cannot prepare hard config: {exc}"
+    else:
+        config_path = location.config_path
+        remove_hard_runtime_config(paths, location)
+
     args = [
-        str(paths.psiphon_bin),
+        str(binary),
         "-config",
-        str(location.config_path),
+        str(config_path),
         "-dataRootDirectory",
         str(root),
     ]
     env = os.environ.copy()
     env.update(go_runtime_env())
-    with log_path.open("ab", buffering=0) as log_handle:
-        process = subprocess.Popen(
-            args,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=env,
-        )
+    try:
+        with log_path.open("ab", buffering=0) as log_handle:
+            process = subprocess.Popen(
+                args,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=env,
+            )
+    except OSError as exc:
+        if hard:
+            remove_hard_runtime_config(paths, location)
+        return False, f"{location.code}: could not start {binary}: {exc}"
 
     pid_file(paths, location).write_text(f"{process.pid}\n", encoding="utf-8")
-    return True, f"{location.code}: started PID {process.pid} | log {log_path}"
+    mode_note = " | hard/CDN" if hard else ""
+    return True, f"{location.code}: started PID {process.pid}{mode_note} | log {log_path}"
 
 
 def stop_pid(pid: int, timeout: float = 8.0) -> bool:
@@ -1416,6 +2024,7 @@ def stop_location(paths: Paths, location: Location) -> tuple[bool, str]:
     pids = running_pids(paths, location)
     if not pids:
         pid_file(paths, location).unlink(missing_ok=True)
+        remove_hard_runtime_config(paths, location)
         return False, f"{location.code}: already stopped"
 
     stopped: list[int] = []
@@ -1423,6 +2032,7 @@ def stop_location(paths: Paths, location: Location) -> tuple[bool, str]:
         if stop_pid(pid):
             stopped.append(pid)
     pid_file(paths, location).unlink(missing_ok=True)
+    remove_hard_runtime_config(paths, location)
     if stopped:
         return True, f"{location.code}: stopped PID {', '.join(str(pid) for pid in stopped)}"
     return False, f"{location.code}: no processes stopped"
@@ -1434,15 +2044,25 @@ def restart_location(paths: Paths, location: Location) -> list[str]:
     return [stop_message, start_message]
 
 
-def command_start(paths: Paths, target: str) -> int:
+def command_start(paths: Paths, target: str, autostart_only: bool = False) -> int:
     require_root("starting Psiphon instances")
     locations = resolve_locations(paths, target)
     if not locations:
         print_warning(f"no configs found in {paths.conf_dir}")
         return 1
+    if autostart_only:
+        locations = [location for location in locations if location_settings(paths, location.code)[1]]
+        if not locations:
+            print("no locations are marked for autostart")
+            return 0
     for location in locations:
-        _, message = start_location(paths, location)
-        print(message)
+        ok, message = start_location(paths, location)
+        if ok:
+            print(message)
+            if not autostart_only:
+                update_location_settings(paths, location.code, autostart=True)
+        else:
+            print_error(message)
     # Best effort like `stop`: a location that is already running, or whose
     # port is taken, must not fail the whole service unit.
     return 0
@@ -1551,6 +2171,7 @@ def sandbox_directives(read_write: list[Path]) -> list[str]:
 def service_unit(paths: Paths) -> str:
     environment_lines = [
         f'Environment="XPSIPHON_BIN={paths.psiphon_bin}"',
+        f'Environment="XPSIPHON_HARD_BIN={paths.hard_bin}"',
         f'Environment="XPSIPHON_CONF_DIR={paths.conf_dir}"',
         f'Environment="XPSIPHON_DATA_DIR={paths.data_dir}"',
         f'Environment="XPSIPHON_LOG_DIR={paths.log_dir}"',
@@ -1574,8 +2195,8 @@ def service_unit(paths: Paths) -> str:
             "Type=oneshot",
             "RemainAfterExit=yes",
             *environment_lines,
-            *sandbox_directives([paths.data_dir, paths.log_dir, paths.run_dir]),
-            f"ExecStart={paths.command_path} start all",
+            *sandbox_directives([paths.conf_dir, paths.data_dir, paths.log_dir, paths.run_dir]),
+            f"ExecStart={paths.command_path} start --autostart all",
             f"ExecStop={paths.command_path} stop all",
             "TimeoutStartSec=120",
             "TimeoutStopSec=120",
@@ -1652,6 +2273,115 @@ def command_autostart(paths: Paths, action: str) -> int:
     raise SystemExit(f"unknown autostart action: {action}")
 
 
+def locations_service_path(paths: Paths) -> Path:
+    return paths.service_path.parent / LOCATIONS_SERVICE_NAME
+
+
+def locations_timer_path(paths: Paths) -> Path:
+    return paths.service_path.parent / LOCATIONS_TIMER_NAME
+
+
+def locations_service_unit(paths: Paths) -> str:
+    environment_lines = [
+        f'Environment="XPSIPHON_BIN={paths.psiphon_bin}"',
+        f'Environment="XPSIPHON_HARD_BIN={paths.hard_bin}"',
+        f'Environment="XPSIPHON_CONF_DIR={paths.conf_dir}"',
+        f'Environment="XPSIPHON_DATA_DIR={paths.data_dir}"',
+        f'Environment="XPSIPHON_LOG_DIR={paths.log_dir}"',
+        f'Environment="XPSIPHON_RUN_DIR={paths.run_dir}"',
+    ]
+    return "\n".join(
+        [
+            "[Unit]",
+            "Description=xPsiphon location availability refresh",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "",
+            "[Service]",
+            "Type=oneshot",
+            *environment_lines,
+            *sandbox_directives([paths.conf_dir, paths.data_dir, paths.log_dir, paths.run_dir]),
+            f"ExecStart={paths.command_path} locations refresh --if-stale --quiet",
+            "TimeoutStartSec=180",
+            "",
+        ]
+    )
+
+
+def locations_timer_unit() -> str:
+    return "\n".join(
+        [
+            "[Unit]",
+            "Description=Daily xPsiphon location availability refresh",
+            "",
+            "[Timer]",
+            "OnCalendar=daily",
+            "RandomizedDelaySec=6h",
+            "Persistent=true",
+            "",
+            "[Install]",
+            "WantedBy=timers.target",
+            "",
+        ]
+    )
+
+
+def locations_auto_status(paths: Paths) -> tuple[bool, str]:
+    timer = locations_timer_path(paths)
+    if not timer.exists():
+        return False, "timer file missing"
+    if not systemd_available():
+        return False, "systemd unavailable"
+    result = systemctl("is-enabled", LOCATIONS_TIMER_NAME)
+    state = result.stdout.strip() or result.stderr.strip() or "unknown"
+    return result.returncode == 0, state
+
+
+def locations_auto_on(paths: Paths) -> int:
+    require_root("enabling location refresh timer")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    locations_service_path(paths).write_text(locations_service_unit(paths), encoding="utf-8")
+    locations_timer_path(paths).write_text(locations_timer_unit(), encoding="utf-8")
+    result = systemctl("daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+    result = systemctl("enable", "--now", LOCATIONS_TIMER_NAME)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or f"systemctl enable {LOCATIONS_TIMER_NAME} failed")
+    print(f"location refresh enabled: {locations_timer_path(paths)}")
+    return 0
+
+
+def locations_auto_off(paths: Paths) -> int:
+    require_root("disabling location refresh timer")
+    if not systemd_available():
+        raise SystemExit("systemd is not available on this host")
+    systemctl("disable", "--now", LOCATIONS_TIMER_NAME)
+    for path in (locations_timer_path(paths), locations_service_path(paths)):
+        path.unlink(missing_ok=True)
+    result = systemctl("daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "systemctl daemon-reload failed")
+    print("location refresh disabled")
+    return 0
+
+
+def command_locations_auto(paths: Paths, action: str) -> int:
+    action = action.lower()
+    if action == "status":
+        enabled, state = locations_auto_status(paths)
+        label = Color.green("enabled") if enabled else Color.red("disabled")
+        print(f"location refresh timer: {label} ({state})")
+        print(f"timer: {locations_timer_path(paths)}")
+        return 0
+    if action == "on":
+        return locations_auto_on(paths)
+    if action == "off":
+        return locations_auto_off(paths)
+    raise SystemExit(f"unknown locations auto action: {action}")
+
+
 def doctor_checks(paths: Paths) -> list[tuple[str, bool, str]]:
     """Doctor checks as (label, ok, detail) rows, shared by CLI and API."""
     checks: list[tuple[str, bool, str]] = []
@@ -1674,6 +2404,24 @@ def doctor_checks(paths: Paths) -> list[tuple[str, bool, str]]:
         else:
             detail = f"{len(locations)} current"
         checks.append(("Config base current", outdated == 0, detail))
+    cache = load_region_cache(paths)
+    checks.append(
+        (
+            "Location availability scan",
+            True,
+            scan_age_text(cache) if cache else "not run yet (optional; sudo xpsiphon locations refresh)",
+        )
+    )
+    hard_locations = [loc.code for loc in locations if location_settings(paths, loc.code)[0] == "hard"]
+    if hard_locations:
+        hard_problem = hard_binary_problem(paths)
+        checks.append(
+            (
+                "Hard core for hard-mode locations",
+                hard_problem is None,
+                hard_problem or f"{paths.hard_bin} ({len(hard_locations)} location(s))",
+            )
+        )
     checks.append(("curl available", shutil.which("curl") is not None, shutil.which("curl") or "missing"))
     checks.append(("systemctl available", shutil.which("systemctl") is not None, shutil.which("systemctl") or "missing"))
     checks.append(("systemd running", systemd_available(), "/run/systemd/system"))
@@ -1694,8 +2442,21 @@ def doctor(paths: Paths) -> int:
 
     if locations:
         print()
-        rows = [[loc.code, location_kind(loc), loc.socks_port, loc.http_port, str(loc.config_path)] for loc in locations]
-        print(table(["Loc", "Type", "SOCKS", "HTTP", "Config"], rows))
+        cache = load_region_cache(paths)
+        rows = []
+        for loc in locations:
+            mode, autostart = location_settings(paths, loc.code)
+            rows.append([
+                loc.code,
+                location_kind(loc),
+                mode,
+                "on" if autostart else "off",
+                availability_for(loc.code, cache),
+                loc.socks_port,
+                loc.http_port,
+                str(loc.config_path),
+            ])
+        print(table(["Loc", "Type", "Mode", "Auto", "Available", "SOCKS", "HTTP", "Config"], rows))
     if failures:
         print()
         print_warning(f"Run the bootstrap installer if this is a fresh server:\n  {ONE_LINE_INSTALL}")
@@ -1713,7 +2474,12 @@ def prompt_location(paths: Paths) -> Location | None:
         print_warning(f"no configs found in {paths.conf_dir}")
         return None
 
-    print(table(["#", "Loc", "Type", "SOCKS", "HTTP"], [[str(i + 1), loc.code, location_kind(loc), loc.socks_port, loc.http_port] for i, loc in enumerate(locations)]))
+    cache = load_region_cache(paths)
+    rows = [
+        [str(i + 1), loc.code, location_kind(loc), availability_for(loc.code, cache), loc.socks_port, loc.http_port]
+        for i, loc in enumerate(locations)
+    ]
+    print(table(["#", "Loc", "Type", "Available", "SOCKS", "HTTP"], rows))
     value = input("Location number/code: ").strip()
     if not value:
         return None
@@ -1764,6 +2530,9 @@ def interactive(paths: Paths) -> int:
         print(f"{Color.cyan('7)')} Restart location")
         print(f"{Color.cyan('8)')} Tail location log")
         print(f"{Color.cyan('9)')} Toggle autostart")
+        print(f"{Color.cyan('l)')} Locations & availability")
+        print(f"{Color.cyan('m)')} Set normal / hard mode")
+        print(f"{Color.cyan('r)')} Refresh locations")
         print(f"{Color.cyan('p)')} Change location port")
         print(f"{Color.cyan('c)')} Upgrade location configs")
         print(f"{Color.cyan('A)')} API server (status / start / stop)")
@@ -1813,6 +2582,25 @@ def interactive(paths: Paths) -> int:
                 pause()
             elif choice == "9":
                 command_autostart(paths, "toggle")
+                pause()
+            elif choice == "l":
+                clear_screen()
+                command_locations(paths)
+                pause()
+            elif choice == "m":
+                clear_screen()
+                location = prompt_location(paths)
+                if location:
+                    value = input(f"Mode for {location.code} [normal/hard]: ").strip().lower()
+                    if value in {"normal", "hard"}:
+                        command_mode(paths, location.code, value)
+                    else:
+                        print_error("mode must be normal or hard")
+                pause()
+            elif choice == "r":
+                clear_screen()
+                require_root("refreshing locations")
+                command_locations(paths, "refresh")
                 pause()
             elif choice == "p":
                 require_root("changing location ports")
@@ -1891,6 +2679,9 @@ def build_parser() -> argparse.ArgumentParser:
               sudo xpsiphon update
               sudo xpsiphon uninstall
               sudo xpsiphon autostart toggle
+              xpsiphon locations
+              sudo xpsiphon locations refresh
+              sudo xpsiphon mode US hard
               sudo xpsiphon api start
               xpsiphon api status
             """
@@ -1900,7 +2691,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("status", help="show full server and Psiphon status")
 
+    mode = subparsers.add_parser("mode", help="set normal or hard (CDN fronting) mode for a location")
+    mode.add_argument("target", help="location code or all")
+    mode.add_argument("mode", choices=["normal", "hard"], help="connection mode")
+
     start = subparsers.add_parser("start", help="start one location or all")
+    start.add_argument("--autostart", action="store_true", help=argparse.SUPPRESS)
     start.add_argument("target", help="location code or all")
 
     stop = subparsers.add_parser("stop", help="stop one location or all")
@@ -1966,18 +2762,92 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("doctor", help="check host prerequisites and configuration")
     subparsers.add_parser("firewall", help="check configured ports against local listeners and common firewalls")
     subparsers.add_parser("ports", help="alias for firewall")
-    subparsers.add_parser("locations", help="list discovered locations")
+    locations = subparsers.add_parser("locations", help="list, scan, or auto-refresh locations")
+    locations.add_argument("action", nargs="?", choices=["list", "refresh", "auto"], default="list")
+    locations.add_argument("auto_action", nargs="?", choices=["on", "off", "status"], default="status")
+    locations.add_argument("--timeout", type=int, default=60, help="scan timeout in seconds (default 60)")
+    locations.add_argument("--dry-run", action="store_true", help="show what a scan would create without writing")
+    locations.add_argument("--if-stale", action="store_true", help="skip the scan if the last success is under 7 days old")
+    locations.add_argument("--quiet", action="store_true", help="with refresh: print only problems and summary")
     subparsers.add_parser("version", help="show the xPsiphon version")
     return parser
 
 
-def command_locations(paths: Paths) -> int:
+def command_locations(
+    paths: Paths,
+    action: str = "list",
+    timeout: int = 60,
+    dry_run: bool = False,
+    if_stale: bool = False,
+    quiet: bool = False,
+    auto_action: str = "status",
+) -> int:
+    if action == "auto":
+        return command_locations_auto(paths, auto_action)
+    if action == "refresh":
+        require_root("refreshing locations")
+        result = refresh_locations(paths, timeout=timeout, dry_run=dry_run, if_stale=if_stale)
+        for level, message in result.events:
+            if level == "error":
+                print_error(message)
+            elif level == "warning":
+                print_warning(message)
+            elif not quiet or not result.ok:
+                print(message)
+        if not result.ok:
+            return 1
+        if quiet:
+            return 0
+
     locations = discover_locations(paths)
     if not locations:
         print_warning(f"no configs found in {paths.conf_dir}")
         return 1
-    rows = [[loc.code, location_kind(loc), loc.socks_port, loc.http_port, str(loc.config_path)] for loc in locations]
-    print(table(["Loc", "Type", "SOCKS", "HTTP", "Config"], rows))
+    cache = load_region_cache(paths)
+    rows = []
+    for loc in locations:
+        mode, autostart = location_settings(paths, loc.code)
+        rows.append([
+            loc.code,
+            location_kind(loc),
+            mode,
+            "on" if autostart else "off",
+            availability_for(loc.code, cache),
+            loc.socks_port,
+            loc.http_port,
+            str(loc.config_path),
+        ])
+    print(table(["Loc", "Type", "Mode", "Auto", "Available", "SOCKS", "HTTP", "Config"], rows))
+    if cache:
+        print()
+        print(f"Last location scan: {scan_age_text(cache)} ({len(cache.get('regions') or [])} regions)")
+        if cache.get("last_error"):
+            print_warning(f"last scan error: {cache['last_error']}")
+    else:
+        print()
+        print_warning("no location scan yet; availability is unknown")
+        print(f"Run: sudo {APP_NAME} locations refresh")
+    return 0
+
+
+def command_mode(paths: Paths, target: str, mode: str) -> int:
+    require_root("changing connection mode")
+    mode = mode.lower()
+    if mode not in {"normal", "hard"}:
+        raise SystemExit("mode must be normal or hard")
+    locations = resolve_locations(paths, target)
+    if not locations:
+        print_warning(f"no configs found in {paths.conf_dir}")
+        return 1
+    for location in locations:
+        update_location_settings(paths, location.code, mode=mode)
+        print(f"{location.code}: mode {mode}")
+        if running_pids(paths, location):
+            print_warning(f"{location.code} is running; restart it to apply the mode")
+    if mode == "hard":
+        problem = hard_binary_problem(paths)
+        if problem:
+            print_warning(problem)
     return 0
 
 
@@ -2179,6 +3049,17 @@ def command_update(paths: Paths, force_psiphon: bool, force_configs: bool) -> in
         except OSError:
             pass
 
+    # Migrate an already-enabled unit to the new autostart-aware ExecStart.
+    # A disabled unit is left alone; enabling it later writes the fresh unit.
+    if systemd_available() and paths.service_path.exists():
+        enabled, _ = autostart_status(paths)
+        if enabled:
+            autostart_on(paths)
+    if systemd_available() and locations_timer_path(paths).exists():
+        enabled, _ = locations_auto_status(paths)
+        if enabled:
+            locations_auto_on(paths)
+
     after = {loc.code for loc in discover_locations(paths)}
     added = sorted(after - before)
 
@@ -2223,12 +3104,14 @@ def command_uninstall(paths: Paths, purge: bool, assume_yes: bool) -> int:
     print("  - stop all running Psiphon locations")
     print(f"  - disable and remove {SERVICE_NAME}")
     print(f"  - disable and remove {API_SERVICE_NAME} (if installed)")
+    print(f"  - disable and remove {LOCATIONS_TIMER_NAME} (if installed)")
     print(f"  - remove the {APP_NAME} and {SHORT_NAME} commands")
     print(f"  - remove runtime dirs: {paths.run_dir}, {paths.log_dir}, {paths.data_dir}")
     if purge:
-        print(Color.yellow(f"  - PURGE configs ({paths.conf_dir}) and Psiphon binary ({paths.psiphon_bin})"))
+        print(Color.yellow(f"  - PURGE configs ({paths.conf_dir}) and Psiphon binaries"))
+        print(f"    ({paths.psiphon_bin}, {paths.hard_bin})")
     else:
-        print(f"  - keep configs and Psiphon binary in {psiphon_dir}")
+        print(f"  - keep configs and Psiphon binaries in {psiphon_dir}")
     print()
 
     if not assume_yes:
@@ -2246,7 +3129,7 @@ def command_uninstall(paths: Paths, purge: bool, assume_yes: bool) -> int:
             print_warning(str(exc))
 
     if systemd_available():
-        systemctl("disable", SERVICE_NAME)
+        systemctl("disable", "--now", SERVICE_NAME)
     if paths.service_path.exists():
         try:
             paths.service_path.unlink()
@@ -2254,13 +3137,22 @@ def command_uninstall(paths: Paths, purge: bool, assume_yes: bool) -> int:
         except OSError as exc:
             print_warning(f"could not remove {paths.service_path}: {exc}")
     if systemd_available():
-        systemctl("disable", API_SERVICE_NAME)
+        systemctl("disable", "--now", API_SERVICE_NAME)
     if paths.api_service_path.exists():
         try:
             paths.api_service_path.unlink()
             print(f"removed {paths.api_service_path}")
         except OSError as exc:
             print_warning(f"could not remove {paths.api_service_path}: {exc}")
+    if systemd_available():
+        systemctl("disable", "--now", LOCATIONS_TIMER_NAME)
+    for unit_path in (locations_timer_path(paths), locations_service_path(paths)):
+        if unit_path.exists():
+            try:
+                unit_path.unlink()
+                print(f"removed {unit_path}")
+            except OSError as exc:
+                print_warning(f"could not remove {unit_path}: {exc}")
     if systemd_available():
         systemctl("daemon-reload")
 
@@ -2289,12 +3181,14 @@ def command_uninstall(paths: Paths, purge: bool, assume_yes: bool) -> int:
                 print(f"removed {paths.api_token_file}")
             except OSError as exc:
                 print_warning(f"could not remove {paths.api_token_file}: {exc}")
-        if paths.psiphon_bin.exists():
+        for binary in dict.fromkeys((paths.psiphon_bin, paths.hard_bin)):
+            if not binary.exists():
+                continue
             try:
-                paths.psiphon_bin.unlink()
-                print(f"removed {paths.psiphon_bin}")
+                binary.unlink()
+                print(f"removed {binary}")
             except OSError as exc:
-                print_warning(f"could not remove {paths.psiphon_bin}: {exc}")
+                print_warning(f"could not remove {binary}: {exc}")
         try:
             if psiphon_dir.exists() and not any(psiphon_dir.iterdir()):
                 psiphon_dir.rmdir()
@@ -2305,7 +3199,7 @@ def command_uninstall(paths: Paths, purge: bool, assume_yes: bool) -> int:
     print()
     print(Color.green("xPsiphon uninstalled."))
     if not purge:
-        print(f"Configs and Psiphon binary were kept in {psiphon_dir}.")
+        print(f"Configs and Psiphon binaries were kept in {psiphon_dir}.")
         print(f"Remove them too with: sudo rm -rf {psiphon_dir}")
         if paths.api_token_file.exists():
             print(f"The API token was kept: {paths.api_token_file} (delete it if no longer needed)")
@@ -2367,10 +3261,15 @@ def api_resolve_locations(paths: Paths, target: str) -> tuple[list[Location], st
     return [], f"unknown location '{target}'. Available locations: {available}"
 
 
-def location_json(paths: Paths, location: Location) -> dict:
+def location_json(paths: Paths, location: Location, cache: dict | None = None) -> dict:
+    mode, autostart = location_settings(paths, location.code)
+    cache = cache if cache is not None else load_region_cache(paths)
     return {
         "code": location.code,
         "kind": location_kind(location),
+        "mode": mode,
+        "autostart": autostart,
+        "available": availability_for(location.code, cache),
         "socks": int(location.socks_port) if location.socks_port.isdigit() else None,
         "http": int(location.http_port) if location.http_port.isdigit() else None,
         "config": str(location.config_path),
@@ -2416,6 +3315,7 @@ def api_status(paths: Paths) -> dict:
         all_pids.extend(pids)
     proc_info = ps_rows(all_pids)
 
+    cache = load_region_cache(paths)
     items: list[dict] = []
     running_locations = 0
     running_processes = 0
@@ -2455,11 +3355,11 @@ def api_status(paths: Paths) -> dict:
         tunnel = (
             tunnel_state_from_log(log_file(paths, location))
             if location_pids_list
-            else {"connected": False, "region": None, "protocol": None, "error": None}
+            else empty_tunnel_state()
         )
         items.append(
             {
-                **location_json(paths, location),
+                **location_json(paths, location, cache),
                 "state": "running" if location_pids_list else "stopped",
                 "tunnel": tunnel,
                 "processes": processes,
@@ -2477,6 +3377,12 @@ def api_status(paths: Paths) -> dict:
         "aggregate_mem_percent": round(total_mem, 1),
         "conf_dir": str(paths.conf_dir),
         "log_dir": str(paths.log_dir),
+        "location_scan": {
+            "last_success": cache.get("last_success"),
+            "age": scan_age_text(cache),
+            "regions": cache.get("regions") or [],
+            "last_error": cache.get("last_error"),
+        },
         "locations": items,
     }
 
@@ -2618,9 +3524,19 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
             self.send_json(200, api_status(paths))
         elif parts == ["api", "locations"]:
             locations = discover_locations(paths)
+            cache = load_region_cache(paths)
             self.send_json(
                 200,
-                {"ok": True, "count": len(locations), "locations": [location_json(paths, loc) for loc in locations]},
+                {
+                    "ok": True,
+                    "count": len(locations),
+                    "scan": {
+                        "age": scan_age_text(cache),
+                        "last_success": cache.get("last_success"),
+                        "regions": cache.get("regions") or [],
+                    },
+                    "locations": [location_json(paths, loc, cache) for loc in locations],
+                },
             )
         elif len(parts) == 3 and parts[0] == "api" and parts[1] == "logs":
             self.endpoint_logs(parts[2])
@@ -2642,6 +3558,10 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
             self.endpoint_autostart_action(parts[2])
         elif len(parts) == 3 and parts[0] == "api" and parts[1] == "port":
             self.endpoint_port(parts[2])
+        elif parts == ["api", "locations", "refresh"]:
+            self.endpoint_refresh()
+        elif len(parts) == 3 and parts[0] == "api" and parts[1] == "mode":
+            self.endpoint_mode(parts[2])
         else:
             self.send_json(404, {"ok": False, "error": f"no such endpoint: POST /{'/'.join(parts)}"})
 
@@ -2658,7 +3578,9 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
                 "endpoints": {
                     "GET /api/version": "show version",
                     "GET /api/status": "full server and per-location status",
-                    "GET /api/locations": "list configured locations",
+                    "GET /api/locations": "list configured locations with availability",
+                    "POST /api/locations/refresh?timeout=60&dry_run=0": "scan Psiphon and create new locations (does not start them)",
+                    "POST /api/mode/{LOC|all}": "set mode: body {\"mode\": \"normal\" or \"hard\"}",
                     "GET /api/logs/{LOC}?lines=100": "tail one location log",
                     "GET /api/autostart": "show systemd autostart state",
                     "GET /api/doctor": "run doctor checks",
@@ -2727,12 +3649,17 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
         for location in locations:
             if action == "restart":
                 messages = restart_location(paths, location)
-                results.append({"code": location.code, "action": "restart", "changed": True, "messages": messages})
+                changed = bool(running_pids(paths, location))
+                if changed:
+                    update_location_settings(paths, location.code, autostart=True)
+                results.append({"code": location.code, "action": "restart", "changed": changed, "messages": messages})
             elif action == "stop":
                 stopped, message = stop_location(paths, location)
                 results.append({"code": location.code, "action": "stop", "changed": stopped, "message": message})
             else:
                 started, message = start_location(paths, location)
+                if started:
+                    update_location_settings(paths, location.code, autostart=True)
                 results.append({"code": location.code, "action": "start", "changed": started, "message": message})
         self.send_json(200, {"ok": True, "results": results})
 
@@ -2824,6 +3751,78 @@ class ApiRequestHandler(BaseHTTPRequestHandler):
         )
 
 
+    def endpoint_refresh(self) -> None:
+        paths = self.require_paths()
+        if not api_running_as_root():
+            self.send_json(
+                403,
+                {"ok": False, "error": f"refreshing locations requires root; run the API service as root: sudo {APP_NAME} api start"},
+            )
+            return
+        params = self.query_params()
+        try:
+            timeout = int(self.query_value(params, "timeout", "60"))
+        except ValueError:
+            timeout = 60
+        timeout = max(5, min(timeout, 180))
+        dry_run = self.query_value(params, "dry_run", "0").lower() in {"1", "true", "yes"}
+        if not _claim_refresh():
+            self.send_json(409, {"ok": False, "error": "a location refresh is already running"})
+            return
+        result = refresh_locations(paths, timeout=timeout, dry_run=dry_run, claimed=True)
+        cache = load_region_cache(paths)
+        locations = discover_locations(paths)
+        self.send_json(
+            200 if result.ok else 500,
+            {
+                "ok": result.ok,
+                "created": result.created,
+                "dry_run": dry_run,
+                "regions": result.probe.regions,
+                "duration": round(result.probe.duration, 2),
+                "events": [{"level": level, "message": message} for level, message in result.events],
+                "locations": [
+                    {"code": location.code, "available": availability_for(location.code, cache)}
+                    for location in locations
+                ],
+            },
+        )
+
+    def endpoint_mode(self, target: str) -> None:
+        paths = self.require_paths()
+        if not api_running_as_root():
+            self.send_json(
+                403,
+                {"ok": False, "error": f"changing mode requires root; run the API service as root: sudo {APP_NAME} api start"},
+            )
+            return
+        body, body_error = self.read_body_json()
+        if body_error:
+            if body_error != "__sent__":
+                self.send_json(400, {"ok": False, "error": body_error})
+            return
+        mode = str((body or {}).get("mode", "")).lower()
+        if mode not in {"normal", "hard"}:
+            self.send_json(400, {"ok": False, "error": "body must contain mode: normal or hard"})
+            return
+        locations, error = api_resolve_locations(paths, target)
+        if error:
+            self.send_json(404, {"ok": False, "error": error})
+            return
+        for location in locations:
+            update_location_settings(paths, location.code, mode=mode)
+        warning = hard_binary_problem(paths) if mode == "hard" else None
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "mode": mode,
+                "codes": [location.code for location in locations],
+                "warning": warning,
+            },
+        )
+
+
 def command_api_serve(paths: Paths, host: str, port: int) -> int:
     """Run the API server in the foreground (Ctrl-C to stop)."""
     if host not in {"127.0.0.1", "localhost", "::1"}:
@@ -2860,6 +3859,7 @@ def command_api_serve(paths: Paths, host: str, port: int) -> int:
 def api_service_unit(paths: Paths, host: str, port: int) -> str:
     environment_lines = [
         f'Environment="XPSIPHON_BIN={paths.psiphon_bin}"',
+        f'Environment="XPSIPHON_HARD_BIN={paths.hard_bin}"',
         f'Environment="XPSIPHON_CONF_DIR={paths.conf_dir}"',
         f'Environment="XPSIPHON_DATA_DIR={paths.data_dir}"',
         f'Environment="XPSIPHON_LOG_DIR={paths.log_dir}"',
@@ -2881,6 +3881,7 @@ def api_service_unit(paths: Paths, host: str, port: int) -> str:
             # tunnel unit's, but still bounded.
             *sandbox_directives(
                 [
+                    paths.conf_dir,
                     paths.data_dir,
                     paths.log_dir,
                     paths.run_dir,
@@ -2996,8 +3997,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return interactive(paths)
         if args.command == "status":
             return print_status(paths)
+        if args.command == "mode":
+            return command_mode(paths, args.target, args.mode)
         if args.command == "start":
-            return command_start(paths, args.target)
+            return command_start(paths, args.target, autostart_only=args.autostart)
         if args.command == "stop":
             return command_stop(paths, args.target)
         if args.command == "restart":
@@ -3036,7 +4039,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command in {"firewall", "ports"}:
             return command_firewall(paths)
         if args.command == "locations":
-            return command_locations(paths)
+            return command_locations(
+                paths,
+                args.action,
+                max(args.timeout, 5),
+                args.dry_run,
+                args.if_stale,
+                args.quiet,
+                args.auto_action,
+            )
     except BrokenPipeError:
         return 0
     except KeyboardInterrupt:

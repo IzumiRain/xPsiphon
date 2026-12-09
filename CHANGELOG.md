@@ -6,6 +6,65 @@ All notable changes to **xPsiphon** are documented in this file.
 
 ---
 
+## [2.3.0] — Unreleased
+
+This release makes the location list **dynamic** without removing any seed
+config, reports per-location availability after a scan, and adds an opt-in
+per-location **hard mode** with a CDN-fronting core. The boot service now starts
+only locations explicitly marked active, and a systemd timer can refresh
+availability daily.
+
+### Added
+
+- **Dynamic location discovery** — `sudo xp locations refresh` starts a
+  short-lived core with a temporary data root and local proxies disabled, reads
+  `AvailableEgressRegions` plus `RemoteServerListResourceDownloaded`, and
+  creates configs only for regions not already present. All 29 seed configs
+  (`AUTO` + 28 countries) are kept. New configs use the lowest free stable
+  port pair and are saved inactive, so a scan never starts a tunnel. A failed
+  or incomplete scan keeps the previous cache and availability.
+- **Availability in the CLI, panel, doctor, and API** — `xp locations` and
+  `xp status` show `available` / `unavailable` / `unknown`, plus each
+  location's mode and active state. `/api/locations` exposes the same fields,
+  and `/api/status` includes a `location_scan` object.
+- **Per-location normal/hard mode** — `sudo xp mode US hard` (or `all`) writes
+  `conf_dir/state.json` and starts the location with
+  `psiphon-tunnel-core-hard` and a private runtime config. Hard mode limits
+  protocols to the fork's CDN-fronted OSSH transports and adds static
+  Fastly/Akamai routes. The base config is never rewritten. Restart is
+  required to apply a mode change.
+- **Installer options `--hard-core PATH` and `--hard-core-sha256 HASH`** — the
+  fork is installed only from a local path, is checked as an ELF, and is
+  optionally SHA-256 verified. It is never downloaded automatically.
+- **Daily location timer** — `sudo xp locations auto on` installs
+  `xpsiphon-locations.service`/`.timer`, running
+  `locations refresh --if-stale --quiet` daily with a randomized delay.
+  `--enable-autostart` enables both the boot service and this timer.
+- **New API endpoints** — `POST /api/locations/refresh` (returns `409` while
+  another scan runs) and `POST /api/mode/{LOC|all}`. A successful start or
+  restart through the API marks the location active.
+
+### Changed
+
+- `xpsiphon.service` now runs `start --autostart all`. Seed locations remain
+  active; newly discovered locations are inactive until started manually.
+  `xp update` and a re-run of the installer migrate an already-enabled unit.
+- A manual `xp start CODE` marks that location active. `stop` does not change
+  the active state.
+- The default scan timeout is 60 seconds; `--timeout`, `--dry-run`,
+  `--if-stale`, and `--quiet` are available.
+- Uninstall removes the location timer and, with `--purge`, both cores.
+
+### Security
+
+- The hard core is third-party GPLv3 software and is never fetched by
+  xPsiphon; operators opt in with a local path and can pin its SHA-256.
+- Location probes run as root in a private temporary directory under the data
+  dir, bind no local proxies, are killed in a `finally` path, and do not parse
+  individual server entries.
+- `state.json`, the region cache, and hard runtime configs are written
+  atomically as `0600`.
+
 ## [2.2.0] — 2026-12-09
 
 This release rebuilds the generated **Psiphon bootstrap parameters** from the

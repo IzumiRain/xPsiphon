@@ -62,6 +62,7 @@ def installer_locations() -> list[tuple[str, int, int]]:
 def make_paths(root: Path, **overrides: Path) -> "xp.Paths":
     values = dict(
         psiphon_bin=root / "psiphon-tunnel-core-x86_64",
+        hard_bin=root / "psiphon-tunnel-core-hard",
         conf_dir=root / "configs",
         data_dir=root / "data",
         log_dir=root / "log",
@@ -344,6 +345,225 @@ class CliTests(unittest.TestCase):
         args = xp.build_parser().parse_args(["config", "upgrade", "--dry-run"])
         self.assertEqual(args.action, "upgrade")
         self.assertTrue(args.dry_run)
+
+
+class LocationAvailabilityTests(unittest.TestCase):
+    def test_unknown_until_first_completed_scan(self) -> None:
+        self.assertEqual(xp.availability_for("US", {}), "unknown")
+        self.assertEqual(xp.availability_for("US", {"regions": ["US"], "last_success": None}), "unknown")
+
+    def test_available_and_unavailable_after_scan(self) -> None:
+        cache = {"regions": ["DE", "US"], "last_success": 1.0}
+        self.assertEqual(xp.availability_for("US", cache), "available")
+        self.assertEqual(xp.availability_for("AUTO", cache), "available")
+        self.assertEqual(xp.availability_for("BG", cache), "unavailable")
+
+    def test_failed_scan_keeps_previous_availability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            xp.save_region_cache(paths, ["US"], 1.0)
+            before = xp.load_region_cache(paths)
+            xp.save_region_cache(paths, [], 2.0, "network down")
+            after = xp.load_region_cache(paths)
+            self.assertEqual(after["regions"], ["US"])
+            self.assertEqual(after["last_success"], before["last_success"])
+            self.assertEqual(after["last_error"], "network down")
+            self.assertEqual(xp.availability_for("US", after), "available")
+
+
+class RegionProbeTests(unittest.TestCase):
+    def test_notice_parser_ignores_junk_and_collects_regions(self) -> None:
+        text = "\n".join(
+            [
+                "not json",
+                json.dumps({"noticeType": "AvailableEgressRegions", "data": {"regions": ["us", "DE", "AUTO", "x"]}}),
+                json.dumps({"noticeType": "RemoteServerListResourceDownloaded", "data": {"bytes": 10}}),
+                json.dumps({"noticeType": "CandidateServers", "data": {"count": 4}}),
+                json.dumps({"noticeType": "CandidateServers", "data": {"count": 2}}),
+            ]
+        )
+        regions, downloads, candidates = xp.parse_probe_notices(text)
+        self.assertEqual(regions, ["DE", "US"])
+        self.assertEqual(downloads, 1)
+        self.assertEqual(candidates, 4)
+
+    def test_incomplete_probe_is_not_complete(self) -> None:
+        self.assertFalse(xp.RegionProbe(["US"], 0, 0, 1.0).complete)
+        self.assertFalse(xp.RegionProbe([], 1, 0, 1.0).complete)
+        self.assertTrue(xp.RegionProbe(["US"], 1, 0, 1.0).complete)
+
+
+class RefreshLocationTests(unittest.TestCase):
+    def write_config(self, directory: Path, code: str, socks: int, http: int) -> None:
+        data = dict(xp.CONFIG_BASE)
+        data["LocalSocksProxyPort"] = socks
+        data["LocalHttpProxyPort"] = http
+        if code != "AUTO":
+            data["EgressRegion"] = code
+        (directory / f"psiphon.{code}.config").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_refresh_creates_new_location_inactive_and_keeps_ports_stable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            paths.conf_dir.mkdir(parents=True)
+            self.write_config(paths.conf_dir, "AUTO", 1080, 8080)
+            self.write_config(paths.conf_dir, "US", 1101, 8101)
+            with mock.patch.object(xp, "probe_regions", return_value=xp.RegionProbe(["DE", "US"], 1, 5, 1.2)):
+                result = xp.refresh_locations(paths)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.created, ["DE"])
+            self.assertTrue((paths.conf_dir / "psiphon.DE.config").exists())
+            new_data = json.loads((paths.conf_dir / "psiphon.DE.config").read_text(encoding="utf-8"))
+            self.assertEqual(new_data["LocalSocksProxyPort"], 1081)
+            self.assertEqual(new_data["LocalHttpProxyPort"], 8081)
+            self.assertEqual(xp.location_settings(paths, "DE"), ("normal", False))
+            self.assertEqual(xp.location_settings(paths, "US"), ("normal", True))
+            cache = xp.load_region_cache(paths)
+            self.assertEqual(cache["regions"], ["DE", "US"])
+            self.assertEqual(xp.availability_for("DE", cache), "available")
+
+    def test_failed_refresh_does_not_create_or_clear_locations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            paths.conf_dir.mkdir(parents=True)
+            self.write_config(paths.conf_dir, "US", 1101, 8101)
+            xp.save_region_cache(paths, ["US"], 1.0)
+            with mock.patch.object(
+                xp,
+                "probe_regions",
+                return_value=xp.RegionProbe(["DE"], 0, 0, 1.0, "server list was not downloaded"),
+            ):
+                result = xp.refresh_locations(paths)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.created, [])
+            self.assertFalse((paths.conf_dir / "psiphon.DE.config").exists())
+            self.assertEqual(xp.load_region_cache(paths)["regions"], ["US"])
+
+    def test_dry_run_allocates_distinct_ports_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            paths.conf_dir.mkdir(parents=True)
+            self.write_config(paths.conf_dir, "AUTO", 1080, 8080)
+            with mock.patch.object(xp, "probe_regions", return_value=xp.RegionProbe(["DE", "FR"], 1, 5, 1.2)):
+                result = xp.refresh_locations(paths, dry_run=True)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.created, ["DE", "FR"])
+            self.assertFalse((paths.conf_dir / "psiphon.DE.config").exists())
+            self.assertFalse((paths.conf_dir / "psiphon.FR.config").exists())
+            self.assertFalse(xp.location_state_path(paths).exists())
+            self.assertFalse(xp.region_cache_path(paths).exists())
+            self.assertTrue(all("SOCKS 1081" in message or "SOCKS 1082" in message for _, message in result.events if "would create" in message))
+
+    def test_if_stale_skips_a_fresh_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            xp.save_region_cache(paths, ["US"], 1.0)
+            with mock.patch.object(xp, "probe_regions", side_effect=AssertionError("must not probe")):
+                result = xp.refresh_locations(paths, if_stale=True)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.created, [])
+
+
+class StartAutostartTests(unittest.TestCase):
+    def test_service_start_only_uses_active_locations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            paths.conf_dir.mkdir(parents=True)
+            for code, socks, http in (("US", 1101, 8101), ("DE", 1087, 8087)):
+                data = dict(xp.CONFIG_BASE)
+                data.update({"LocalSocksProxyPort": socks, "LocalHttpProxyPort": http, "EgressRegion": code})
+                (paths.conf_dir / f"psiphon.{code}.config").write_text(json.dumps(data), encoding="utf-8")
+            xp.update_location_settings(paths, "US", autostart=False)
+            calls: list[str] = []
+            def fake_start(paths_arg: xp.Paths, location: xp.Location) -> tuple[bool, str]:
+                calls.append(location.code)
+                return True, f"{location.code}: started"
+            with mock.patch.object(xp, "require_root"), mock.patch.object(xp, "start_location", side_effect=fake_start):
+                xp.command_start(paths, "all", autostart_only=True)
+            self.assertEqual(calls, ["DE"])
+
+    def test_failed_manual_start_does_not_mark_location_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            paths.conf_dir.mkdir(parents=True)
+            data = dict(xp.CONFIG_BASE)
+            data.update({"LocalSocksProxyPort": 1101, "LocalHttpProxyPort": 8101, "EgressRegion": "US"})
+            (paths.conf_dir / "psiphon.US.config").write_text(json.dumps(data), encoding="utf-8")
+            xp.update_location_settings(paths, "US", autostart=False)
+            with mock.patch.object(xp, "require_root"), mock.patch.object(xp, "start_location", return_value=(False, "failed")):
+                xp.command_start(paths, "US")
+            self.assertEqual(xp.location_settings(paths, "US"), ("normal", False))
+
+    def test_manual_start_marks_location_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            paths.conf_dir.mkdir(parents=True)
+            data = dict(xp.CONFIG_BASE)
+            data.update({"LocalSocksProxyPort": 1101, "LocalHttpProxyPort": 8101, "EgressRegion": "US"})
+            (paths.conf_dir / "psiphon.US.config").write_text(json.dumps(data), encoding="utf-8")
+            xp.update_location_settings(paths, "US", autostart=False)
+            with mock.patch.object(xp, "require_root"), mock.patch.object(xp, "start_location", return_value=(True, "started")):
+                xp.command_start(paths, "US")
+            self.assertEqual(xp.location_settings(paths, "US"), ("normal", True))
+
+
+class HardModeTests(unittest.TestCase):
+    def write_config(self, paths: xp.Paths) -> xp.Location:
+        paths.conf_dir.mkdir(parents=True)
+        data = dict(xp.CONFIG_BASE)
+        data.update({"LocalSocksProxyPort": 1101, "LocalHttpProxyPort": 8101, "EgressRegion": "US"})
+        path = paths.conf_dir / "psiphon.US.config"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return xp.Location("US", "US", path, "1101", "8101")
+
+    def test_hard_runtime_config_adds_fork_keys_without_touching_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            location = self.write_config(paths)
+            original = location.config_path.read_text(encoding="utf-8")
+            runtime = xp.write_hard_runtime_config(paths, location)
+            data = json.loads(runtime.read_text(encoding="utf-8"))
+            self.assertEqual(location.config_path.read_text(encoding="utf-8"), original)
+            self.assertNotIn("LimitTunnelProtocols", json.loads(original))
+            self.assertEqual(data["LimitTunnelProtocols"], xp.HARD_CDN_PROTOCOLS)
+            self.assertTrue(data["DisableTactics"])
+            self.assertTrue(data["FrontedMeekCDNScanUseBuiltInSpec"])
+            self.assertEqual(data["FrontedMeekDialOverridesProbability"], 1.0)
+            self.assertTrue(data["EmitDiagnosticNotices"])
+            self.assertEqual(len(data["FrontedMeekDialOverrides"]), 2 + len(xp.HARD_EDGE_IPS))
+            edge = data["FrontedMeekDialOverrides"][-1]
+            self.assertIn("a.akamaihd.net", edge["VerifyServerNames"])
+
+    def test_hard_process_is_recognized_by_runtime_config_and_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            location = self.write_config(paths)
+            runtime = xp.write_hard_runtime_config(paths, location)
+            cmdline = f"{paths.hard_bin} -config {runtime} -dataRootDirectory /tmp/x"
+            with mock.patch.object(xp, "read_proc_cmdline", return_value=cmdline):
+                self.assertTrue(xp.pid_matches_location(123, paths, location))
+
+    def test_service_and_timer_units_use_new_entrypoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(Path(tmp))
+            service = xp.service_unit(paths)
+            self.assertIn("start --autostart all", service)
+            self.assertIn("XPSIPHON_HARD_BIN", service)
+            self.assertIn(str(paths.conf_dir), service)
+            locations_service = xp.locations_service_unit(paths)
+            self.assertIn("locations refresh --if-stale --quiet", locations_service)
+            self.assertIn("Persistent=true", xp.locations_timer_unit())
+            api_service = xp.api_service_unit(paths, "127.0.0.1", 8900)
+            self.assertIn("XPSIPHON_HARD_BIN", api_service)
+            writable = next(line for line in api_service.splitlines() if line.startswith("ReadWritePaths="))
+            self.assertIn(str(paths.conf_dir), writable)
+
+    def test_refresh_claim_rejects_concurrent_work(self) -> None:
+        self.assertTrue(xp._claim_refresh())
+        try:
+            self.assertFalse(xp._claim_refresh())
+        finally:
+            xp._release_refresh_claim()
 
 
 class VersionConsistencyTests(unittest.TestCase):

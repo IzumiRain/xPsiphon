@@ -1,0 +1,8 @@
+# Keep every tracked file LF in the repo and in the working tree on all
+# platforms. Signed releases hash install.sh and xpsiphon, so a CRLF rewrite
+# would change the bytes we verify.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.webp binary
+*.gif binary

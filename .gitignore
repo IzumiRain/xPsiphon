@@ -10,9 +10,13 @@ __pycache__/
 .env
 .env.*
 *.key
-*.pem
 id_rsa*
 known_hosts
+
+# Release signing key material: private keys NEVER belong in the repo.
+# Only the published public key (keys/release-public.pem) is tracked.
+*.pem
+!keys/release-public.pem
 
 # OS/editor noise
 .DS_Store

@@ -8,7 +8,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-2.1.0-2ea043?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.2.0-2ea043?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%20%2F%20Linux-e95420?style=flat-square)](#-step-1--get-a-server)
 [![Dependencies](https://img.shields.io/badge/python-3.8%2B%20(no%20pip%20deps)-ffd343?style=flat-square)](#)
@@ -42,6 +42,7 @@ can install it. Every step below is written for a first-timer.
 - [Command cheat-sheet](#%EF%B8%8F-command-cheat-sheet)
 - [Locations & ports](#-locations--ports)
 - [Change a location's port](#-change-a-locations-port)
+- [Config base & upgrades](#-config-base--upgrades)
 - [Logs](#-logs)
 - [Firewall & open ports](#-firewall--open-ports)
 - [Ping & speed tests](#-ping--speed-tests)
@@ -109,7 +110,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/IzumiRain/xPsiphon/main/inst
 That's it. The installer does everything for you:
 
 - ✅ installs `curl`, `ca-certificates`, and `python3` if they are missing
-- ✅ downloads the Psiphon core engine
+- ✅ downloads the Psiphon core engine and verifies it against a pinned
+  SHA-256
 - ✅ installs the `xpsiphon` command **and** the short `xp` alias
 - ✅ creates all the location configs (`AUTO` + 28 countries)
 - ✅ sets up the log, data, and run folders
@@ -117,7 +119,7 @@ That's it. The installer does everything for you:
 When it finishes, check that it worked:
 
 ```bash
-xp version      # should print: xPsiphon 2.0.0
+xp version      # should print: xPsiphon 2.2.0
 xp doctor       # should show green OK lines
 ```
 
@@ -137,6 +139,19 @@ Check that it is running:
 ```bash
 xp status
 ```
+
+Besides the process table, `xp status` prints a **Tunnels** block for the
+running locations. The exit region and transport come from the engine's own
+notices, not from what the config requested:
+
+```text
+Loc   Tunnel      Exit region   Transport                Last error
+AUTO  connected   JP            FRONTED-MEEK-OSSH        -
+DE    connecting  -             INPROXY-WEBRTC-OSSH      -
+```
+
+A "connected" notice means the tunnel is up; only `xp test` proves that
+traffic flows through it. The same fields are available from the API.
 
 Want a specific country instead? Use its two-letter code (see the
 [full list](#-locations--ports)):
@@ -171,6 +186,7 @@ You'll get a panel where you can, with a single keypress:
 - 🔁 toggle autostart
 - 🔌 manage the HTTP API server (status / start / stop)
 - 🔧 change a location's SOCKS/HTTP port
+- 🧩 upgrade existing configs to the current base
 - 🧱 run the firewall / open-port check
 - 📶 run ping / speed tests
 - 🩺 run doctor checks
@@ -195,6 +211,9 @@ You'll get a panel where you can, with a single keypress:
 | `xp logs US` | Show the latest log lines for a location |
 | `xp logs US -f` | Follow a location's log live |
 | `sudo xp port US --socks 1201 --http 8201` | Change a location's ports |
+| `xp config show` | Show the config base + outdated configs |
+| `sudo xp config upgrade` | Upgrade configs in place (ports preserved) |
+| `sudo xp config upgrade --dry-run` | Preview a config upgrade |
 | `xp firewall` | Check local ports + UFW/firewalld |
 | `xp ports` | Alias for `xp firewall` |
 | `xp test` | Test all running locations |
@@ -273,6 +292,39 @@ location is running, restart it to apply the change:
 ```bash
 sudo xp restart GB
 ```
+
+## 🧩 Config base & upgrades
+
+Every config xPsiphon generates carries the same bootstrap parameters as the
+official Psiphon client:
+
+- the production **propagation channel** and **sponsor** IDs, so the handshake
+  looks like a normal Psiphon client;
+- **four mirrored remote server-list endpoints**, plus four obfuscated list
+  roots, with `OnlyAfterAttempts` fallbacks — one blocked host no longer stops
+  server discovery;
+- **`ServerEntrySignaturePublicKey`**, so downloaded server entries are checked
+  with Ed25519 instead of being accepted unverified;
+- upgrade downloading and feedback uploading disabled.
+
+Configs from xPsiphon 2.1 and older lack the signature key, carry a placeholder
+channel ID, and list a single S3 server list. New installs get the current base
+automatically; existing installs can move over **without losing custom ports or
+`EgressRegion`**:
+
+```bash
+xp config show                      # show the base and which configs differ
+sudo xp config upgrade --dry-run    # preview the per-file changes
+sudo xp config upgrade              # write them
+sudo xp restart all                 # apply to running tunnels
+```
+
+Only the keys xPsiphon owns are rewritten. Ports, `EgressRegion`, and any key
+you added yourself are preserved. A deprecated `RemoteServerListUrl` left in an
+old config is harmless: the core ignores it once `RemoteServerListURLs` exists.
+
+> ⚠️ `sudo xp update --force-configs` is different: it regenerates configs from
+> scratch and **resets custom ports**. Use `config upgrade` to keep them.
 
 ## 📜 Logs
 
@@ -403,6 +455,9 @@ disk) — the environment value always wins.
 | `POST` | `/api/autostart/{on\|off\|toggle}` | Change autostart |
 | `POST` | `/api/port/{LOC}` | Change ports: `{"socks": 1201, "http": 8201}` |
 
+`/api/status` includes a `tunnel` object per location with `connected`,
+`region`, `protocol`, and `error`, read from the running engine's notices.
+
 `{LOC}` is a location code (`AUTO`, `US`, `DE`, …). Endpoints that change the
 system (`start`, `stop`, `restart`, `autostart`, `port`) need the service to run
 as root and return `403` otherwise — when you install it with `sudo xp api
@@ -459,10 +514,14 @@ New locations are added but not started automatically. Start them when ready:
 sudo xp start all
 ```
 
+> 🧩 Updates leave existing config files untouched, so an older config base stays
+> behind. Adopt the current base in place — ports and `EgressRegion` are kept —
+> with `sudo xp config upgrade`, then `sudo xp restart all` to apply it.
+
 Optional, opt-in refreshes (these *can* be disruptive):
 
 ```bash
-sudo xp update --force-psiphon    # also re-download the core binary
+sudo xp update --force-psiphon    # re-download the pinned core (SHA-256 checked)
 sudo xp update --force-configs    # overwrite configs (RESETS custom ports)
 ```
 
@@ -588,9 +647,13 @@ full details in [SECURITY.md](SECURITY.md):
 - **Runtime directories are validated** — the manager refuses to use a data
   directory that someone else pre-created in `/tmp` (a known local-attack
   pattern against root services).
-- **Downloads are sanity-checked** before being executed as root (size +
-  ELF/x86-64 header). The bootstrap still fetches code over TLS from GitHub;
-  pin `XPSIPHON_GITHUB_REF` to a tag if you want a frozen supply chain.
+- **The Psiphon core is pinned and checksum-verified.** The installer fetches
+  a reviewed upstream revision (commit `196a723`) and refuses to install it
+  unless the SHA-256 matches; it also checks that the file is an x86-64 ELF
+  before executing it as root. A silently changed upstream file therefore
+  cannot run. `--latest-psiphon` (or `XPSIPHON_PSIPHON_URL`) opts out
+  deliberately. Generated configs additionally verify downloaded server entries
+  with `ServerEntrySignaturePublicKey`.
 
 > 🔎 Found a security bug? See [Reporting a vulnerability](#-reporting-a-vulnerability)
 > — please do not open a public issue.
@@ -673,6 +736,35 @@ sudo cat /etc/psiphon/api-token
 
 </details>
 
+<details>
+<summary><code>Psiphon core checksum mismatch</code></summary>
+
+The installer deletes the download and stops instead of installing a file it
+cannot verify. Re-run the installer; repeated failures mean the download is
+being corrupted or altered in transit, and the check should not be bypassed
+lightly. Only if you accept that risk, install with `--latest-psiphon`
+(upstream master, unpinned) or point `XPSIPHON_PSIPHON_URL` at a source you
+trust (custom URLs are not checksum-verified).
+
+</details>
+
+<details>
+<summary>Which config base am I on?</summary>
+
+```bash
+xp config show
+```
+
+If any location is listed as outdated, upgrade in place (custom ports and
+`EgressRegion` are preserved) and restart:
+
+```bash
+sudo xp config upgrade
+sudo xp restart all
+```
+
+</details>
+
 
 ## ✨ Features
 
@@ -685,14 +777,20 @@ sudo cat /etc/psiphon/api-token
 - Customizable per-location SOCKS/HTTP ports (CLI or panel)
 - Start / stop / restart one location or all locations
 - Full status view with server usage and per-process Psiphon CPU/RAM
+- Live tunnel state: actual exit region, transport, and last error per location
+- Production Psiphon bootstrap parameters (signature-verified server entries,
+  four mirrored server-list endpoints)
 - Separate log file per location
 - Firewall / open-port checker for UFW and firewalld
 - Per-location ping and download speed tests through SOCKS
 - Safe, non-disruptive in-place updates
+- In-place config-base upgrades that preserve ports (`xp config upgrade`)
+- Pinned Psiphon core download, verified with SHA-256
 - Clean uninstall (with optional purge)
 - Optional `systemd` autostart
 - **JSON HTTP API** with token auth, for programmatic control
 - **No Python package dependencies**
+- Standard-library unit tests (`python3 -m unittest discover -s tests`)
 
 ## 🙌 Credits
 

@@ -17,6 +17,3 @@ known_hosts
 # OS/editor noise
 .DS_Store
 Thumbs.db
-
-# Local test suite (kept on the maintainer's machine, not distributed)
-tests/

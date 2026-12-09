@@ -6,6 +6,77 @@ All notable changes to **xPsiphon** are documented in this file.
 
 ---
 
+## [2.2.0] — 2026-12-09
+
+This release rebuilds the generated **Psiphon bootstrap parameters** from the
+real production client, adds an in-place **config upgrade**, and makes
+`xp status` report each tunnel's actual exit region and transport. The Psiphon
+core download is now pinned and checksum-verified.
+
+### Added
+
+- **`xp config show` and `sudo xp config upgrade`** — `show` prints the base and
+  lists configs that differ from it; `upgrade` rewrites only the keys xPsiphon
+  owns, preserving custom ports, `EgressRegion`, and operator-added keys.
+  `--dry-run` previews the per-file changes. `xp doctor` now reports an
+  outdated base as a failing check.
+- **Production config base** — generated configs now carry the production
+  `PropagationChannelId` and `SponsorId`, a `ServerEntrySignaturePublicKey`
+  (Ed25519), `ClientVersion 189`, `UseIndistinguishableTLS`, and **four**
+  remote server-list URLs plus **four** obfuscated list roots: one
+  unconditional and three `OnlyAfterAttempts: 2` fallbacks, all base64-encoded
+  as the core expects. Upgrade downloading and feedback uploading stay off.
+- **Real tunnel state in `xp status` and `/api/status`** — a new Tunnels block
+  (and a `tunnel` object per location in the API) reports what the engine
+  actually established: the exit region from `ConnectedServerRegion`, the
+  transport selected by `ConnectingServer`, and the last failure while no
+  tunnel is up (`Error`, `Alert`, `EstablishTunnelTimeout`,
+  `SocksProxyPortInUse`, `HttpProxyPortInUse`). The `BuildInfo` notice starts a
+  fresh run in an appended log, and transient per-server errors do not mark a
+  working tunnel down. The block only covers running locations.
+- **Pinned Psiphon core** — the installer downloads a reviewed upstream commit
+  (`196a723`) and refuses to install it unless the SHA-256 matches; the file is
+  also checked to be an x86-64 ELF before it is executed as root.
+  `--latest-psiphon` (or `XPSIPHON_PSIPHON_URL`) restores the previous
+  "whatever upstream serves" behaviour for people who need it.
+- **Restored `tests/`** — the suite lost with the old working copy is back as a
+  standard-library unit suite: config discovery and ordering, the config base,
+  in-place upgrades (idempotence, preserved ports), tunnel-notice parsing,
+  header-only API authentication with its failed-auth throttle, table
+  rendering, CLI parsing, version consistency between the script, the
+  installer, and both READMEs, and drift between `configs/` and the installer.
+  Run it with `python3 -m unittest discover -s tests -v` or
+  `bash tests/run_all.sh`; POSIX ownership and atomic-write checks run on
+  Linux.
+
+### Changed
+
+- `xp status` now shows the tunnel table only for running locations, keeping
+  the output short when many configs are configured.
+- Starting a location whose configured port is already taken reports the
+  conflict and skips that location instead of launching a tunnel that cannot
+  bind. `start all` keeps starting the rest and still exits 0, so the oneshot
+  service unit is not marked failed by one busy port.
+- Port changes and config upgrades write atomically (`mkstemp` + `fsync` +
+  `os.replace`) as `0644`, so a crash cannot leave a truncated config.
+
+### Fixed
+
+- Tunnel-log parsing ignores junk lines and a truncated tail instead of
+  crashing on a partially written notice.
+- The 2.1.0 changelog listed `?token=` as an accepted API authentication
+  method. It never was: the same release removed it, and the README,
+  `SECURITY.md`, and the Persian changelog already documented headers only.
+
+### Security
+
+- The Psiphon core binary is verified against a pinned SHA-256, closing the
+  "upstream publishes no checksums" gap left in 2.1.0. A mismatch deletes the
+  download and aborts instead of executing it as root.
+- Server entries are signature-checked with the production Ed25519 public key
+  instead of being accepted unverified.
+
+---
 ## [2.1.0] — 2026-09-11
 
 This release adds a **JSON HTTP API** and **multi-distribution installer
@@ -41,7 +112,7 @@ programmatically. No new dependencies.
     `/api/test/{LOC|all}`, `/api/autostart/{on|off|toggle}`, `/api/port/{LOC}`
 - **API authentication** — a token generated on first use and stored in
   `/etc/psiphon/api-token` with `0600` permissions. Accepted as
-  `Authorization: Bearer`, `X-Api-Token`, or `?token=`. Comparison is
+  `Authorization: Bearer` or `X-Api-Token` (headers only). Comparison is
   constant-time. `XPSIPHON_API_TOKEN` overrides the file.
 - **API service management** — `xp api serve` (foreground) and
   `sudo xp api start|stop|restart|status` (systemd service
@@ -68,7 +139,7 @@ programmatically. No new dependencies.
   after a purge. A non-purge uninstall now tells you it was kept.
 - A test suite under `tests/` (installer branches, architecture gate, offline
   end-to-end install, process lifecycle, HTTP API), runnable with
-  `sudo bash tests/run_all.sh`. Verified end to end on real servers:
+  `bash tests/run_all.sh`. Verified end to end on real servers:
   openSUSE Leap 15.4, AlmaLinux 9 (SELinux Enforcing), Debian 12 and
   Ubuntu 22.04 — with live tunnels on the Netherlands servers (HTTP 204,
   ~100–280 ms, 1.4–2.4 MB/s through SOCKS).

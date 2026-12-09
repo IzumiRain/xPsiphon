@@ -3,13 +3,21 @@ set -euo pipefail
 
 APP_NAME="xpsiphon"
 SHORT_NAME="xp"
-VERSION="2.1.0"
+VERSION="2.2.0"
 GITHUB_REPO="${XPSIPHON_GITHUB_REPO:-IzumiRain/xPsiphon}"
 GITHUB_REF="${XPSIPHON_GITHUB_REF:-main}"
 RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_REF}"
 INSTALLER_URL="${RAW_BASE}/install.sh"
 APP_URL="${RAW_BASE}/${APP_NAME}"
-PSIPHON_CORE_URL="https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/master/linux/psiphon-tunnel-core-x86_64"
+# The Psiphon core runs as root, so it is pinned to a reviewed upstream
+# revision whose SHA-256 is verified before installation. --latest-psiphon (or
+# XPSIPHON_PSIPHON_URL) deliberately opts out of that guarantee.
+PSIPHON_CORE_REPO="https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries"
+PSIPHON_CORE_COMMIT="196a723c3f07a35df0e36aa05190ad1cf3922d61"
+PSIPHON_CORE_SHA256="d83dcaa632b265536852e2d97c45eb4831960f8dbcb2d8638293d5958483705b"
+PSIPHON_CORE_PINNED_URL="${PSIPHON_CORE_REPO}/${PSIPHON_CORE_COMMIT}/linux/psiphon-tunnel-core-x86_64"
+PSIPHON_CORE_LATEST_URL="${PSIPHON_CORE_REPO}/master/linux/psiphon-tunnel-core-x86_64"
+PSIPHON_CORE_URL="${PSIPHON_CORE_PINNED_URL}"
 
 INSTALL_PATH="${XPSIPHON_INSTALL_PATH:-/usr/local/bin/${APP_NAME}}"
 SHORT_PATH="${XPSIPHON_SHORT_PATH:-/usr/local/bin/${SHORT_NAME}}"
@@ -24,6 +32,7 @@ copy_configs=1
 force_configs=0
 install_psiphon=1
 force_psiphon=0
+pin_psiphon=1
 enable_autostart=0
 offline=0
 manager_python=""
@@ -65,6 +74,8 @@ Options:
   --force-configs     Overwrite existing generated configs
   --skip-psiphon      Do not install/download the Psiphon core binary
   --force-psiphon     Re-download the Psiphon core binary even if it exists
+  --latest-psiphon    Follow the upstream master branch instead of the pinned
+                      release (disables SHA-256 verification)
   --enable-autostart  Enable xpsiphon.service after install
   --offline           Install without network: use the xpsiphon script and the
                       Psiphon binary placed next to this installer, and do not
@@ -87,6 +98,9 @@ while [[ $# -gt 0 ]]; do
     --force-psiphon)
       force_psiphon=1
       ;;
+    --latest-psiphon)
+      pin_psiphon=0
+      ;;
     --enable-autostart)
       enable_autostart=1
       ;;
@@ -105,6 +119,15 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if [[ -n "${XPSIPHON_PSIPHON_URL:-}" ]]; then
+  PSIPHON_CORE_URL="${XPSIPHON_PSIPHON_URL}"
+  pin_psiphon=0
+elif [[ "${pin_psiphon}" -eq 1 ]]; then
+  PSIPHON_CORE_URL="${PSIPHON_CORE_PINNED_URL}"
+else
+  PSIPHON_CORE_URL="${PSIPHON_CORE_LATEST_URL}"
+fi
 
 if [[ "${EUID}" -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1; then
@@ -161,9 +184,9 @@ check_architecture() {
 }
 
 # The core binary is executed as root, so a truncated or non-executable
-# download must never be installed silently. Upstream publishes no checksums,
-# so verify a plausible size plus the ELF header (magic + x86-64 machine type)
-# as a baseline check; full checksum pinning remains a documented tradeoff.
+# download must never be installed silently. Verify a plausible size plus the
+# ELF header (magic + x86-64 machine type) first, then -- for the pinned
+# revision -- the SHA-256 checked in install_psiphon_binary.
 verify_elf_binary() {
   local path="$1"
   local size header
@@ -329,6 +352,33 @@ download_file() {
   rm -f "${tmp}"
 }
 
+# Return the SHA-256 of a file, or fail when no checksum tool is available.
+sha256_file() {
+  local file="$1"
+  if need_command sha256sum; then
+    sha256sum "${file}" | awk '{print $1}'
+  elif need_command shasum; then
+    shasum -a 256 "${file}" | awk '{print $1}'
+  elif need_command openssl; then
+    openssl dgst -sha256 "${file}" | awk '{print $NF}'
+  else
+    return 1
+  fi
+}
+
+# 0: match, 1: mismatch, 2: no checksum tool available.
+verify_sha256() {
+  local file="$1" expected="$2" actual
+  if ! actual="$(sha256_file "${file}")"; then
+    return 2
+  fi
+  if [[ "${actual,,}" != "${expected,,}" ]]; then
+    echo "  expected: ${expected}" >&2
+    echo "  actual:   ${actual}" >&2
+    return 1
+  fi
+}
+
 # On SELinux systems in Enforcing mode (RHEL/Fedora/Rocky/Alma), a binary copied
 # into /usr/local/bin can keep a label that blocks execution. Relabeling is
 # best-effort: it is a no-op where SELinux/chcon is absent.
@@ -428,6 +478,20 @@ install_psiphon_binary() {
   log "Downloading Psiphon core binary"
   download_file "${PSIPHON_CORE_URL}" "${PSIPHON_BIN}" "0755"
   verify_elf_binary "${PSIPHON_BIN}"
+  if [[ "${pin_psiphon}" -eq 1 ]]; then
+    local sha_result=0
+    verify_sha256 "${PSIPHON_BIN}" "${PSIPHON_CORE_SHA256}" || sha_result=$?
+    if [[ "${sha_result}" -ne 0 ]]; then
+      rm -f "${PSIPHON_BIN}"
+      if [[ "${sha_result}" -eq 2 ]]; then
+        fail "Cannot verify the Psiphon core checksum: no sha256sum, shasum, or openssl. Install coreutils, or re-run with --latest-psiphon."
+      fi
+      fail "Psiphon core checksum mismatch; the download was removed. Re-run, or use --latest-psiphon to install upstream master unverified."
+    fi
+    log "Psiphon core SHA-256 verified (${PSIPHON_CORE_COMMIT:0:12})"
+  else
+    warn "Unpinned Psiphon core: skipping SHA-256 verification."
+  fi
   relabel_binary "${PSIPHON_BIN}"
 }
 
@@ -463,11 +527,59 @@ public_key = (
 )
 
 base = {
-    "PropagationChannelId": "FFFFFFFFFFFFFFFF",
+    "ClientPlatform": "Linux",
+    "ClientVersion": "189",
+    "EnableFeedbackUpload": False,
+    "EnableUpgradeDownload": False,
+    "ObfuscatedServerListRootURLs": [
+        {
+            "URL": "aHR0cHM6Ly9zMy5hbWF6b25hd3MuY29tL3BzaXBob24vd2ViL21qcjQtcDIzci1wdXdsL29zbA==",
+            "OnlyAfterAttempts": 0,
+            "SkipVerify": False,
+        },
+        {
+            "URL": "aHR0cHM6Ly93d3cucmFjZWVnZ3V4ZGFzLmNvbS93ZWIvbWpyNC1wMjNyLXB1d2wvb3Ns",
+            "OnlyAfterAttempts": 2,
+            "SkipVerify": True,
+        },
+        {
+            "URL": "aHR0cHM6Ly93d3cuc3lzdGVtc2FmYXJpdW5pdmVyc2l0eWRlYnQuY29tL3dlYi9tanI0LXAyM3ItcHV3bC9vc2w=",
+            "OnlyAfterAttempts": 2,
+            "SkipVerify": True,
+        },
+        {
+            "URL": "aHR0cHM6Ly93d3cuYmxvZ3NmbWNhbmNlcmNpdGl6ZW4uY29tL3dlYi9tanI0LXAyM3ItcHV3bC9vc2w=",
+            "OnlyAfterAttempts": 2,
+            "SkipVerify": True,
+        },
+    ],
+    "PropagationChannelId": "92AACC5BABE0944C",
     "RemoteServerListDownloadFilename": "remote_server_list",
     "RemoteServerListSignaturePublicKey": public_key,
-    "RemoteServerListUrl": "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed",
-    "SponsorId": "FFFFFFFFFFFFFFFF",
+    "RemoteServerListURLs": [
+        {
+            "URL": "aHR0cHM6Ly9zMy5hbWF6b25hd3MuY29tL3BzaXBob24vd2ViL21qcjQtcDIzci1wdXdsL3NlcnZlcl9saXN0X2NvbXByZXNzZWQ=",
+            "OnlyAfterAttempts": 0,
+            "SkipVerify": False,
+        },
+        {
+            "URL": "aHR0cHM6Ly93d3cucmFjZWVnZ3V4ZGFzLmNvbS93ZWIvbWpyNC1wMjNyLXB1d2wvc2VydmVyX2xpc3RfY29tcHJlc3NlZA==",
+            "OnlyAfterAttempts": 2,
+            "SkipVerify": True,
+        },
+        {
+            "URL": "aHR0cHM6Ly93d3cuc3lzdGVtc2FmYXJpdW5pdmVyc2l0eWRlYnQuY29tL3dlYi9tanI0LXAyM3ItcHV3bC9zZXJ2ZXJfbGlzdF9jb21wcmVzc2Vk",
+            "OnlyAfterAttempts": 2,
+            "SkipVerify": True,
+        },
+        {
+            "URL": "aHR0cHM6Ly93d3cuYmxvZ3NmbWNhbmNlcmNpdGl6ZW4uY29tL3dlYi9tanI0LXAyM3ItcHV3bC9zZXJ2ZXJfbGlzdF9jb21wcmVzc2Vk",
+            "OnlyAfterAttempts": 2,
+            "SkipVerify": True,
+        },
+    ],
+    "ServerEntrySignaturePublicKey": "sHuUVTWaRyh5pZwy4UguSgkwmBe0EHtJJkoF5WrxmvA=",
+    "SponsorId": "1BC527D3D09985CF",
     "UseIndistinguishableTLS": True,
 }
 
@@ -597,6 +709,7 @@ Useful commands:
   sudo xpsiphon start AUTO
   sudo xp start AUTO
   sudo xpsiphon start all
+  sudo xpsiphon config upgrade   # upgrade existing configs in place
   sudo xpsiphon update
   sudo xpsiphon uninstall
 

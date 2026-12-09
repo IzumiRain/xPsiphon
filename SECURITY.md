@@ -6,8 +6,8 @@ Only the latest release receives security fixes.
 
 | Version | Supported |
 | --- | --- |
-| 2.1.0 | ✅ |
-| < 2.1.0 | ❌ |
+| 2.2.x | ✅ |
+| < 2.2.0 | ❌ |
 
 ## Reporting a vulnerability
 
@@ -71,9 +71,11 @@ real vulnerability:
    token can start/stop tunnels and change ports as root.
 4. **The update path is a supply-chain trust decision.** The bootstrap
    installer and `xp update` fetch code and the Psiphon core binary over TLS
-   from GitHub, and execute them as root. Downloads are sanity-checked (size +
-   ELF/x86-64 header) but not cryptographically pinned, because upstream does
-   not publish checksums. Operators who want a frozen supply chain can set
+   from GitHub, and execute them as root. Since 2.2.0 the core is pinned to a
+   reviewed upstream commit and its SHA-256 is verified before installation;
+   a mismatch deletes the download and aborts. The file is additionally checked
+   to be an x86-64 ELF. The manager's own code is still fetched from the
+   configured Git ref, so operators who want a frozen supply chain should set
    `XPSIPHON_GITHUB_REF` to a specific tag.
 5. **Runtime directories are defended against local attacks.** The data root
    defaults to `/tmp/psiphon` (world-writable parent), so the manager refuses
@@ -93,21 +95,33 @@ This project undergoes structured security reviews built on Google's
 **[Mantis](https://github.com/google/mantis)** methodology (threat model →
 plan → hunter pass → independent review → exploit reproduction → patch →
 re-attack → calibrated report). The pass completed for 2.1.0 raised seven
-findings — all reproduced where possible, all patched, and all covered by
-regression tests in `tests/` (see the `Security` section of the
-[CHANGELOG](CHANGELOG.md)). The full report is kept out of the repository;
-ask the maintainer if you need it.
+findings — all reproduced where possible and all patched (see the `Security`
+section of the [CHANGELOG](CHANGELOG.md)). The parts that can be exercised
+without root or a live tunnel — runtime-directory ownership checks, atomic
+config writes, and the API authentication rules — are covered by the
+standard-library suite in `tests/` (restored in 2.2.0):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The full report is kept out of the repository; ask the maintainer if you need
+it.
 
 ## Known accepted risks
 
 These are deliberate, documented tradeoffs rather than oversights:
 
 1. **One-line install (`curl … | bash`)** executes network-fetched code as
-   root, protected by TLS only. If you require a frozen supply chain, download
-   the installer, review it, and run it locally (`--offline` is supported).
-2. **No checksum pinning of the Psiphon core binary** — upstream publishes no
-   checksums to pin against. The installer verifies size and ELF/x86-64
-   headers as a baseline; a real integrity guarantee needs upstream support.
+   root, protected by TLS only. The installer script itself is not
+   self-checksummed. If you require a frozen supply chain, download the
+   installer at a pinned ref, review it, and run it locally (`--offline` is
+   supported).
+2. **The pinned core can lag upstream** — 2.2.0 installs a reviewed commit
+   and verifies its SHA-256, which protects against silently changed upstream
+   files but also means the pin must be updated deliberately. Running with
+   `--latest-psiphon` (or `XPSIPHON_PSIPHON_URL`) bypasses the check and
+   accepts whatever upstream serves; only do that if you trust that channel.
 3. **Binding the API to a public interface** (`--host 0.0.0.0`) exposes the
    API to the network. The CLI warns about this; do it only with a firewall
    restricting the port to trusted IPs.
@@ -121,6 +135,9 @@ These are deliberate, documented tradeoffs rather than oversights:
 - `chmod 600 /etc/psiphon/api-token` is enforced at creation; never copy the
   token into URLs or shell history.
 - Keep the server updated (`sudo xp update`); security fixes land in releases.
+- Check the config base after an update with `xp config show`; if a location
+  is listed as outdated, run `sudo xp config upgrade` (ports are preserved) to
+  pick up signature-verified server entries.
 - The server does not need any inbound ports open for the tunnels to work —
   all proxy listeners are loopback-only. Only open ports if you deliberately
   want LAN/VPN peers to reach your proxies, and restrict the sources.
